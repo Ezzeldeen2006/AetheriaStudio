@@ -1,0 +1,170 @@
+#version 460 core
+
+#include "common/types.glsl"
+
+// 64x64 gameplay probe grid (4x4 workgroups of 16x16 threads -> < 0.015 ms on RTX 3050!)
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(r32f, binding = IMG_SLOT0)    readonly uniform image2D uBedrockH;
+layout(r32f, binding = IMG_SLOT1)    readonly uniform image2D uSandH;
+layout(r32f, binding = IMG_SLOT2)    readonly uniform image2D uWaterH;
+layout(rg32f, binding = IMG_SLOT3)   readonly uniform image2D uLavaHT;
+layout(rgba16f, binding = IMG_SLOT4) readonly uniform image2D uVegFireWet;
+
+layout(std430, binding = SSBO_PROBES) buffer ProbesBuffer {
+    vec4 cursorSample;        // x = groundH, y = sandH, z = waterH, w = lavaH
+    vec4 villageHazards[4];   // [0]: village center max(waterH, lavaH, fire, groundH)
+    uint walkMaskBits[128];   // 64x64 walkability bitmask (4096 bits)
+} uProbes;
+
+struct Particle {
+    vec4 posLife;
+    vec4 velMaxLife;
+    vec4 colorSize;
+    vec4 typeDrag;
+};
+
+layout(std430, binding = SSBO_PARTICLES) buffer ParticleBuffer {
+    Particle uParticles[];
+};
+
+layout(std430, binding = SSBO_PARTICLE_META) buffer ParticleMetaBuffer {
+    uint uSpawnCursor;
+    uint uActiveApprox;
+    uint uReactEvents;
+    uint uPad0;
+};
+
+float Hash11(float p) {
+    p = fract(p * 0.1031);
+    p *= p + 33.33;
+    p *= p + p;
+    return fract(p);
+}
+
+void main() {
+    ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if (g.x >= 64 || g.y >= 64) return;
+
+    int res = int(uFluidGrid.x + 0.5);
+    float seaLevel = uFluidGrid.w;
+    float cellSize = uFluidGrid.z;
+
+    // Sample corresponding cell inside 512x512 sim grid
+    ivec2 p = clamp(ivec2((vec2(g) + vec2(0.5)) / 64.0 * float(res - 1)), ivec2(1), ivec2(res - 2));
+    float h = imageLoad(uBedrockH, p).r + imageLoad(uSandH, p).r;
+    float w = imageLoad(uWaterH, p).r;
+    float l = imageLoad(uLavaHT, p).r;
+    float f = imageLoad(uVegFireWet, p).g;
+
+    float hL = imageLoad(uBedrockH, p + ivec2(-1, 0)).r + imageLoad(uSandH, p + ivec2(-1, 0)).r;
+    float hR = imageLoad(uBedrockH, p + ivec2( 1, 0)).r + imageLoad(uSandH, p + ivec2( 1, 0)).r;
+    float hD = imageLoad(uBedrockH, p + ivec2( 0,-1)).r + imageLoad(uSandH, p + ivec2( 0,-1)).r;
+    float hU = imageLoad(uBedrockH, p + ivec2( 0, 1)).r + imageLoad(uSandH, p + ivec2( 0, 1)).r;
+    float slope = length(vec2(hR - hL, hU - hD)) / max(2.0 * cellSize, 1e-4);
+
+    // Walkable if dry land above sea level with safe slope (OR solid Cryo-Locked Water!), no lava/fire
+    bool jellified = (uFluidTsunamiWave.y > 0.15) && (w > 0.04) && (l < 0.05);
+    bool walkable = (((h > seaLevel + 0.35) && (w < 0.32) && (slope < 1.25)) || jellified) && (l < 0.05) && (f < 0.15);
+    if (walkable) {
+        uint bitIdx = uint(g.y * 64 + g.x);
+        atomicOr(uProbes.walkMaskBits[bitIdx >> 5u], 1u << (bitIdx & 31u));
+    }
+
+    // Continuous atmospheric rain streaks while [2] Rainstorm / Monsoon is active!
+    if (uFluidTsunamiWave.z > 0.05) {
+        uint tickIdx = uint(uFluidTsunamiWave.w * 60.0 + 0.5);
+        float rndR = Hash11(float(g.x * 193 + g.y * 541 + int(tickIdx % 180u) * 31));
+        if (rndR > 0.992) {
+            float halfSize = uFluidGrid.y * 0.5;
+            vec2 wxz = vec2(-halfSize + float(p.x) * cellSize, -halfSize + float(p.y) * cellSize);
+            uint slot = atomicAdd(uSpawnCursor, 1u) % MAX_PARTICLES;
+            Particle rp;
+            rp.posLife    = vec4(wxz.x, max(h + w, seaLevel) + 28.0 + rndR * 12.0, wxz.y, 1.25);
+            rp.velMaxLife = vec4(-2.5, -24.0, 1.5, 1.25);
+            rp.colorSize  = vec4(0.62, 1.65, 2.35, 0.34);
+            rp.typeDrag   = vec4(3.0, 0.15, -4.0, rndR);
+            uParticles[slot] = rp;
+        }
+    }
+
+    // Emit crisp crest-lip mist droplets ONLY along interior steep breaking tsunami fronts (never a border fog wall!)
+    bool inInterior = (p.x > 28 && p.x < res - 28 && p.y > 28 && p.y < res - 28);
+    if (inInterior && w > 2.6 && (h + w) > seaLevel + 3.8 && l < 0.05 && uFluidTsunamiWave.y < 0.45) {
+        float wAhead = imageLoad(uWaterH, p + ivec2(0, 1)).r;
+        float wLeft  = imageLoad(uWaterH, p + ivec2(-1, 0)).r;
+        float frontDrop = max(abs(w - wAhead), abs(w - wLeft));
+        if (frontDrop > 1.25) {
+            uint tickIdx = uint(uFluidTsunamiWave.w * 60.0 + 0.5);
+            float rnd = Hash11(float(g.x * 97 + g.y * 389 + int(tickIdx % 120u) * 17));
+            if (rnd > 0.994) {
+                float halfSize = uFluidGrid.y * 0.5;
+                vec2 wxz = vec2(-halfSize + float(p.x) * cellSize, -halfSize + float(p.y) * cellSize);
+                uint slot = atomicAdd(uSpawnCursor, 1u) % MAX_PARTICLES;
+                Particle sp;
+                sp.posLife    = vec4(wxz.x, h + w + 0.35, wxz.y, 0.48 + rnd * 0.28);
+                sp.velMaxLife = vec4((rnd - 0.5) * 4.5, 4.2 + rnd * 4.5, (fract(rnd * 13.7) - 0.5) * 4.5, 0.80);
+                sp.colorSize  = vec4(0.92, 0.97, 1.0, 0.14 + rnd * 0.16);
+                sp.typeDrag   = vec4(2.0, 0.45, -10.5, rnd); // kind=2 -> fine crest spray!
+                uParticles[slot] = sp;
+            }
+        }
+    } else if (inInterior && w > 0.12 && w < 2.4 && h > seaLevel + 8.0 && l < 0.05) {
+        // Waterfall plunge-pool mist drifting upward from steep basalt cascades
+        float groundDrop = max(max(abs(h - hL), abs(h - hR)), max(abs(h - hD), abs(h - hU)));
+        if (groundDrop > 0.70) {
+            uint tickIdx = uint(uFluidTsunamiWave.w * 60.0 + 0.5);
+            float rnd = Hash11(float(g.x * 131 + g.y * 419 + int(tickIdx % 120u) * 23));
+            if (rnd > 0.978) {
+                float halfSize = uFluidGrid.y * 0.5;
+                vec2 wxz = vec2(-halfSize + float(p.x) * cellSize, -halfSize + float(p.y) * cellSize);
+                uint slot = atomicAdd(uSpawnCursor, 1u) % MAX_PARTICLES;
+                Particle sp;
+                sp.posLife    = vec4(wxz.x, h + w + 0.25, wxz.y, 0.85 + rnd * 0.45);
+                sp.velMaxLife = vec4((rnd - 0.5) * 2.2, 2.2 + rnd * 2.4, (fract(rnd * 17.3) - 0.5) * 2.2, 1.35);
+                sp.colorSize  = vec4(0.88, 0.96, 1.0, 0.42 + rnd * 0.45);
+                sp.typeDrag   = vec4(2.0, 0.55, -2.2, rnd);
+                uParticles[slot] = sp;
+            }
+        }
+    }
+
+    // Thread (0,0) samples a 9-point footprint around up to 4 Villages (uVillageCenters[0..3]) + emits cozy hearth smoke!
+    if (g.x == 0 && g.y == 0) {
+        float halfSize = uFluidGrid.y * 0.5;
+        uint tickIdx = uint(uFluidTsunamiWave.w * 60.0 + 0.5);
+        for (int vi = 0; vi < 4; ++vi) {
+            if (uVillageCenters[vi].z < 0.5) {
+                uProbes.villageHazards[vi] = vec4(0.0);
+                continue;
+            }
+            vec2 vXZ = uVillageCenters[vi].xy;
+            float maxW = 0.0, maxL = 0.0, maxF = 0.0, centerH = 0.0;
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    vec2 sXZ = vXZ + vec2(float(dx), float(dy)) * 8.0;
+                    ivec2 sp = clamp(ivec2(round(((sXZ + vec2(halfSize)) / max(uFluidGrid.y, 1.0)) * float(res - 1))), ivec2(0), ivec2(res - 1));
+                    maxW = max(maxW, imageLoad(uWaterH, sp).r);
+                    maxL = max(maxL, imageLoad(uLavaHT, sp).r);
+                    maxF = max(maxF, imageLoad(uVegFireWet, sp).g);
+                    if (dx == 0 && dy == 0) {
+                        centerH = imageLoad(uBedrockH, sp).r + imageLoad(uSandH, sp).r;
+                    }
+                }
+            }
+            uProbes.villageHazards[vi] = vec4(maxW, maxL, maxF, centerH);
+
+            if (maxL < 0.05 && maxW < 0.45 && ((tickIdx + uint(vi) * 3u) % 10u) == 0u) {
+                float r1 = Hash11(float(tickIdx + uint(vi) * 19u) * 0.37);
+                float r2 = Hash11(float(tickIdx + uint(vi) * 23u) * 0.73 + 11.7);
+                uint slot = atomicAdd(uSpawnCursor, 1u) % MAX_PARTICLES;
+                Particle sp;
+                sp.posLife    = vec4(vXZ.x + (r1 - 0.5) * 0.8, centerH + 1.4, vXZ.y + (r2 - 0.5) * 0.8, 3.8 + r1 * 1.6);
+                sp.velMaxLife = vec4((r1 - 0.5) * 0.7, 2.2 + r2 * 0.9, (r2 - 0.5) * 0.7, 5.4);
+                sp.colorSize  = vec4(0.84, 0.86, 0.90, 2.1 + r1 * 0.9);
+                sp.typeDrag   = vec4(0.0, 0.35, -0.35, r1);
+                uParticles[slot] = sp;
+            }
+        }
+    }
+}

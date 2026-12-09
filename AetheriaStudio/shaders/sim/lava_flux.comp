@@ -1,0 +1,78 @@
+#version 460 core
+
+#include "common/types.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(r32f, binding = IMG_SLOT0)    readonly  uniform image2D uBedrockH;
+layout(r32f, binding = IMG_SLOT1)    readonly  uniform image2D uSandH;
+layout(rg32f, binding = IMG_SLOT2)   readonly  uniform image2D uLavaIn;
+layout(rgba32f, binding = IMG_SLOT3) readonly  uniform image2D uFluxIn;
+layout(rgba32f, binding = IMG_SLOT4) writeonly uniform image2D uFluxOut;
+
+float TotalGround(ivec2 p) {
+    return imageLoad(uBedrockH, p).r + imageLoad(uSandH, p).r;
+}
+
+void main() {
+    int res = int(uFluidGrid.x + 0.5);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= res || p.y >= res) return;
+
+    float l  = uFluidGrid.z;
+    // 2 lava substeps per 1/60s tick -> subDt = 1/120s
+    float dt = (1.0 / 60.0) * 0.5;
+    float g  = uFluidPhys.y;
+
+    float bC = TotalGround(p);
+    vec2 ltC = imageLoad(uLavaIn, p).rg;
+    float hLava = max(ltC.r, 0.0);
+    float tempC = ltC.g;
+    float surfC = bC + hLava;
+
+    vec4 fOld = imageLoad(uFluxIn, p);
+    if (any(isnan(fOld)) || any(isinf(fOld))) fOld = vec4(0.0);
+
+    // Temperature-dependent viscous mobility: 1200C flows smoothly, <600C creeps like thick syrup!
+    float mobility = smoothstep(500.0, 1120.0, tempC);
+    float effPipe  = uFluidLavaPhys.x * (0.08 + 0.92 * mobility);
+    float damping  = mix(0.68, 0.92, mobility);
+    float accel    = dt * effPipe * (g / max(l, 1e-4));
+
+    // Yield-stress threshold: very thin cooling lava stops creeping on flat ground
+    float yieldSlope = mix(0.10, 0.004, mobility);
+
+    float fL = 0.0, fR = 0.0, fT = 0.0, fB = 0.0;
+    if (p.x > 0) {
+        ivec2 n = ivec2(p.x - 1, p.y);
+        float dH = surfC - (TotalGround(n) + max(imageLoad(uLavaIn, n).r, 0.0)) - yieldSlope;
+        fL = max(0.0, fOld.x * damping + accel * dH);
+    }
+    if (p.x < res - 1) {
+        ivec2 n = ivec2(p.x + 1, p.y);
+        float dH = surfC - (TotalGround(n) + max(imageLoad(uLavaIn, n).r, 0.0)) - yieldSlope;
+        fR = max(0.0, fOld.y * damping + accel * dH);
+    }
+    if (p.y > 0) {
+        ivec2 n = ivec2(p.x, p.y - 1);
+        float dH = surfC - (TotalGround(n) + max(imageLoad(uLavaIn, n).r, 0.0)) - yieldSlope;
+        fT = max(0.0, fOld.z * damping + accel * dH);
+    }
+    if (p.y < res - 1) {
+        ivec2 n = ivec2(p.x, p.y + 1);
+        float dH = surfC - (TotalGround(n) + max(imageLoad(uLavaIn, n).r, 0.0)) - yieldSlope;
+        fB = max(0.0, fOld.w * damping + accel * dH);
+    }
+
+    vec4 fNew = clamp(vec4(fL, fR, fT, fB), vec4(0.0), vec4(1500.0));
+    float fSum = fNew.x + fNew.y + fNew.z + fNew.w;
+    if (fSum > 1e-9 && hLava > 1e-5) {
+        float K = min(1.0, (hLava * l * l * 0.9999) / max(fSum * dt, 1e-9));
+        fNew *= K;
+    } else {
+        fNew = vec4(0.0);
+    }
+
+    if (any(isnan(fNew)) || any(isinf(fNew))) fNew = vec4(0.0);
+    imageStore(uFluxOut, p, fNew);
+}

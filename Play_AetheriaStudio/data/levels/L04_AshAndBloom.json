@@ -1,0 +1,45 @@
+{
+  "id": "L04",
+  "name": "Twin Calderas",
+  "archetype": "twin",
+  "subtitle": "ACT I: Directorate seismic charges wake dual volcanoes above two coastal colony outposts.",
+  "tip": "Cast [1] Petrify on the main lava river and [5] Meteor Blast to breach blocked obsidian channels or redirect magma!",
+  "seed": 314,
+  "duration_sec": 85.0,
+  "sun_azimuth": 64.0,
+  "sun_elevation_start": 22.0,
+  "sun_elevation_end": 10.0,
+  "target_veg_pct": 36.0,
+  "require_totem_link": true,
+  "powers": {
+    "petrify": 3,
+    "rain": 3,
+    "uplift": 3,
+    "still": 2,
+    "meteor": 2
+  },
+  "disasters": [
+    {
+      "time_sec": 16.0,
+      "kind": "eruption",
+      "strength": 8.5,
+      "duration_sec": 20.0,
+      "label": "Twin Caldera Eruption"
+    },
+    {
+      "time_sec": 42.0,
+      "kind": "wildfire",
+      "strength": 24.3,
+      "x": -51.0,
+      "z": 51.0,
+      "label": "West Grove Wildfire"
+    },
+    {
+      "time_sec": 63.0,
+      "kind": "tsunami",
+      "strength": 11.0,
+      "edge": "south",
+      "label": "Lagoon Surge"
+    }
+  ]
+}

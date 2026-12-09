@@ -1,0 +1,63 @@
+#version 460 core
+
+#include "common/types.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(r32f, binding = IMG_SLOT0)  readonly  uniform image2D uBedrockH;
+layout(r32f, binding = IMG_SLOT1)  readonly  uniform image2D uSandIn;
+layout(r32f, binding = IMG_SLOT2)  writeonly uniform image2D uSandOut;
+layout(rg16f, binding = IMG_SLOT3) readonly  uniform image2D uWaterVel;
+
+float SampleSurf(ivec2 q) {
+    return imageLoad(uBedrockH, q).r + imageLoad(uSandIn, q).r;
+}
+
+void main() {
+    int res = int(uFluidGrid.x + 0.5);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= res || p.y >= res) return;
+
+    float cellSize = uFluidGrid.z;
+    // Angle of repose ~34 degrees -> talus threshold = tan(34 deg) * cellSize
+    float talus = 0.6745 * cellSize;
+
+    float sC = max(imageLoad(uSandIn, p).r, 0.0);
+    float hC = imageLoad(uBedrockH, p).r + sC;
+
+    // Symmetric conservative pairwise sand slumping (exchange between C and each 4-neighbor)
+    const ivec2 offs[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+    float netDelta = 0.0;
+
+    for (int i = 0; i < 4; ++i) {
+        ivec2 n = p + offs[i];
+        if (n.x < 0 || n.x >= res || n.y < 0 || n.y >= res) continue;
+
+        float sN = max(imageLoad(uSandIn, n).r, 0.0);
+        float hN = imageLoad(uBedrockH, n).r + sN;
+        float diff = hC - hN;
+
+        if (diff > talus && sC > 1e-4) {
+            // Slump from C to N (capped at 1/8 of available sand per neighbor for strict positivity)
+            float excess = diff - talus;
+            float move = min(excess * 0.16, sC * 0.18);
+            netDelta -= move;
+        } else if (-diff > talus && sN > 1e-4) {
+            // Exact matching symmetric inflow from N to C!
+            float excess = (-diff) - talus;
+            float move = min(excess * 0.16, sN * 0.18);
+            netDelta += move;
+        }
+    }
+
+    // Gentle hydraulic sand scouring by fast water currents (shifts sand downstream slightly)
+    vec2 wv = imageLoad(uWaterVel, p).rg;
+    float spd = length(wv);
+    if (spd > 2.4 && sC > 0.02) {
+        netDelta -= min(sC * 0.015, (spd - 2.4) * 0.0025);
+    }
+
+    float sNew = clamp(sC + netDelta, 0.0, 32.0);
+    if (isnan(sNew) || isinf(sNew)) sNew = sC;
+    imageStore(uSandOut, p, vec4(sNew, 0.0, 0.0, 0.0));
+}

@@ -1,0 +1,94 @@
+#version 460 core
+
+#include "common/types.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(rg32f, binding = IMG_SLOT0)   readonly  uniform image2D uLavaIn;
+layout(rg32f, binding = IMG_SLOT1)   writeonly uniform image2D uLavaOut;
+layout(rgba32f, binding = IMG_SLOT2) readonly  uniform image2D uFluxCur;
+layout(rg16f, binding = IMG_SLOT3)   writeonly uniform image2D uLavaVel;
+layout(r32f, binding = IMG_SLOT4)    uniform image2D uBedrockH;
+layout(rg16f, binding = IMG_SLOT5)   uniform image2D uObsidian;
+
+void main() {
+    int res = int(uFluidGrid.x + 0.5);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= res || p.y >= res) return;
+
+    float l     = uFluidGrid.z;
+    float l2    = max(l * l, 1e-6);
+    float dt    = (1.0 / 60.0) * 0.5;
+    float coolR = uFluidLavaPhys.z;
+
+    vec2 ltOld = imageLoad(uLavaIn, p).rg;
+    float hOld = max(ltOld.r, 0.0);
+    float tOld = ltOld.g;
+    vec4 fOut  = imageLoad(uFluxCur, p);
+
+    float inL = 0.0, tL = tOld;
+    float inR = 0.0, tR = tOld;
+    float inT = 0.0, tT = tOld;
+    float inB = 0.0, tB = tOld;
+
+    if (p.x > 0) {
+        inL = imageLoad(uFluxCur, ivec2(p.x - 1, p.y)).y;
+        tL  = imageLoad(uLavaIn,  ivec2(p.x - 1, p.y)).g;
+    }
+    if (p.x < res - 1) {
+        inR = imageLoad(uFluxCur, ivec2(p.x + 1, p.y)).x;
+        tR  = imageLoad(uLavaIn,  ivec2(p.x + 1, p.y)).g;
+    }
+    if (p.y > 0) {
+        inT = imageLoad(uFluxCur, ivec2(p.x, p.y - 1)).w;
+        tT  = imageLoad(uLavaIn,  ivec2(p.x, p.y - 1)).g;
+    }
+    if (p.y < res - 1) {
+        inB = imageLoad(uFluxCur, ivec2(p.x, p.y + 1)).z;
+        tB  = imageLoad(uLavaIn,  ivec2(p.x, p.y + 1)).g;
+    }
+
+    float sumIn  = inL + inR + inT + inB;
+    float sumOut = fOut.x + fOut.y + fOut.z + fOut.w;
+    float dV     = dt * (sumIn - sumOut);
+    float hNew   = max(0.0, hOld + dV / l2);
+
+    // Conservative enthalpy advection: mix remaining local lava temp + inflowing neighbor temps
+    float hRemain = max(0.0, hOld - (dt * sumOut) / l2);
+    float thermSum = hRemain * tOld
+                   + (dt / l2) * (inL * tL + inR * tR + inT * tT + inB * tB);
+    float tNew = (hNew > 1e-5) ? (thermSum / max(hNew, 1e-5)) : 0.0;
+
+    // Radiative cooling: thin tongues cool faster than deep magma rivers
+    if (hNew > 1e-4) {
+        float thinFactor = clamp(0.65 / max(hNew, 0.18), 0.45, 2.6);
+        tNew = max(tNew - coolR * thinFactor * dt, 350.0);
+    }
+
+    // Natural air-cooling solidification below 540 C turns stagnant lava into permanent dark volcanic basalt!
+    if (hNew > 0.006 && tNew < 540.0) {
+        float freeze = min(hNew, 0.45 * dt);
+        hNew -= freeze;
+        float bed = imageLoad(uBedrockH, p).r;
+        imageStore(uBedrockH, p, vec4(bed + freeze, 0.0, 0.0, 0.0));
+        vec2 obs = imageLoad(uObsidian, p).rg;
+        obs.r = clamp(obs.r + freeze * 1.5, 0.0, 1.0);
+        obs.g = max(obs.g, 0.42);
+        imageStore(uObsidian, p, vec4(obs, 0.0, 0.0));
+    }
+
+    if (isnan(hNew) || isinf(hNew)) hNew = 0.0;
+    if (isnan(tNew) || isinf(tNew)) tNew = 0.0;
+    hNew = clamp(hNew, 0.0, 40.0);
+    if (hNew <= 1e-4) tNew = 0.0;
+
+    float lx = 0.5 * ((inL - fOut.x) + (fOut.y - inR));
+    float lz = 0.5 * ((inT - fOut.z) + (fOut.w - inB));
+    float hAvg = max(0.5 * (hOld + hNew), 0.08);
+    vec2 vel = vec2(lx, lz) / max(l * hAvg, 1e-4);
+    vel = clamp(vel * smoothstep(0.008, 0.05, hNew), vec2(-12.0), vec2(12.0));
+    if (any(isnan(vel)) || any(isinf(vel))) vel = vec2(0.0);
+
+    imageStore(uLavaOut, p, vec4(hNew, tNew, 0.0, 0.0));
+    imageStore(uLavaVel, p, vec4(vel, 0.0, 0.0));
+}

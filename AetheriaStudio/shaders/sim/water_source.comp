@@ -1,0 +1,153 @@
+#version 460 core
+
+#include "common/types.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(r32f, binding = IMG_SLOT0) readonly uniform image2D uBedrockH;
+layout(r32f, binding = IMG_SLOT1) readonly uniform image2D uSandH;
+layout(r32f, binding = IMG_SLOT2) uniform image2D uWaterH;
+layout(rgba32f, binding = IMG_SLOT3) uniform image2D uWaterFlux;
+
+const float PI = 3.14159265359;
+
+void main() {
+    int res = int(uFluidGrid.x + 0.5);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= res || p.y >= res) return;
+
+    float worldSize = uFluidGrid.y;
+    float halfSize  = worldSize * 0.5;
+    float cellSize  = uFluidGrid.z;
+    float seaLevel  = uFluidGrid.w;
+    vec2 worldXZ    = vec2(-halfSize + float(p.x) * cellSize, -halfSize + float(p.y) * cellSize);
+
+    float b = imageLoad(uBedrockH, p).r + imageLoad(uSandH, p).r;
+    float w = imageLoad(uWaterH, p).r;
+    vec4 f  = imageLoad(uWaterFlux, p);
+    if (isnan(w) || isinf(w)) w = 0.0;
+    if (any(isnan(f)) || any(isinf(f))) f = vec4(0.0);
+
+    float stillFactor = clamp(uFluidTsunamiWave.y, 0.0, 1.0);
+    bool isJellified  = (stillFactor > 0.15);
+
+    // 1. Optional carved Spring Shrine emitter (paused during Jellify!)
+    if (uFluidSpring.w > 0.0 && !isJellified) {
+        float dSpring = length(worldXZ - uFluidSpring.xy);
+        float rSpring = max(uFluidSpring.z, 1.0);
+        if (dSpring < rSpring) {
+            float falloff = 1.0 - smoothstep(0.0, rSpring, dSpring);
+            float headRoom = clamp(3.5 - w, 0.0, 1.0);
+            w += uFluidSpring.w * (1.0 / 60.0) * falloff * headRoom;
+        }
+    }
+
+    // 2. Global rainfall (Rainstorm power / monsoon events, gentle accumulation so terraces never flood)
+    if (uFluidTsunamiWave.z > 0.001 && !isJellified) {
+        w += uFluidTsunamiWave.z * 0.14 * (1.0 / 60.0);
+    }
+
+    // 3. One-shot water drop / burst
+    if (abs(uFluidDrop.w) > 1e-6) {
+        float dDrop = length(worldXZ - uFluidDrop.xy);
+        float rDrop = max(uFluidDrop.z, 1.0);
+        if (dDrop < rDrop) {
+            float falloff = 1.0 - smoothstep(0.0, rDrop, dDrop);
+            w += uFluidDrop.w * falloff;
+        }
+    }
+
+    // 4. Open-ocean boundary & Smooth 3-Stage Rolling Soliton Tsunami Generator!
+    bool closedBasin = (uFluidTsunami.w > 0.5);
+    float targetSeaW = max(0.0, seaLevel - b);
+    if (!closedBasin && !isJellified) {
+        int phase = int(uFluidTsunami.z + 0.5); // 0=none, 1=drawback, 2=soliton surge
+        int edge  = int(uFluidTsunami.x + 0.5); // 0=West, 1=East, 2=North, 3=South
+        float prog = clamp(uFluidTsunamiWave.x, 0.0, 1.0);
+        float waveH = max(uFluidTsunami.y, 0.0);
+
+        float dIn = 0.0;
+        float latU = 0.5;
+        if (edge == 0)      { dIn = float(p.x);             latU = float(p.y) / float(res); }
+        else if (edge == 1) { dIn = float(res - 1 - p.x);   latU = float(p.y) / float(res); }
+        else if (edge == 2) { dIn = float(p.y);             latU = float(p.x) / float(res); }
+        else                { dIn = float(res - 1 - p.y);   latU = float(p.x) / float(res); }
+
+        bool handledByTsunami = false;
+
+        if (phase == 1) {
+            // Stage 1: Dramatic coastal drawback (pulls shallow bay & lagoon water down so wet seabed exposes!)
+            float landMask = 1.0 - smoothstep(-1.8, 0.8, b);
+            float band = smoothstep(10.0, 44.0, dIn) * (1.0 - smoothstep(180.0, 275.0, dIn)) * landMask;
+            float env  = sin(prog * PI);
+            float draw = 4.6 * band * env;
+            if (band > 0.005) {
+                w = mix(w, max(0.08, targetSeaW - draw), 0.22 * band);
+                handledByTsunami = (dIn < 270.0);
+            }
+        } else if (phase == 2) {
+            // Stage 2: Organic, multi-harmonic curving Pacific Soliton Wave (full L03 hazard energy, ZERO straight bar!)
+            float arcCurve = 58.0 * sin(latU * PI)
+                           + 18.0 * sin(latU * PI * 3.0 + 0.60)
+                           + 9.0  * sin(latU * PI * 7.0 - prog * 3.5);
+            float crestPos = 18.0 + prog * 280.0 + arcCurve;
+            float sigma = 35.0 + 4.5 * sin(latU * PI * 5.0 + 1.1);
+            float x = (dIn - crestPos) / sigma;
+            // Natural asymmetric ocean wave: steep curling leading front (x > 0), sweeping backslope (x < 0)
+            float asymX = (x > 0.0) ? (x * 1.32) : (x * 0.62);
+            float coshX = cosh(clamp(asymX, -6.0, 6.0));
+            float sech2 = 1.0 / (coshX * coshX);
+
+            float edgeGuard = smoothstep(8.0, 28.0, dIn);
+            // Stop forcing soliton height offshore so physical shallow-water gravity carries the breaking wave smoothly
+            // onto beaches and lowlands without ever piling into vertical spikes against coastal cliffs!
+            float windwardMask = 1.0 - smoothstep(155.0, 215.0, dIn);
+            float lateralFade = smoothstep(0.02, 0.18, latU) * (1.0 - smoothstep(0.82, 0.98, latU));
+            // Drive soliton elevation strictly over open water & shallow reefs (landTaper hits 0 before hillsides -> zero cliff spikes!)
+            float landTaper = 1.0 - smoothstep(-8.5, 0.8, b);
+            float organicHeight = 1.02 + 0.12 * sin(latU * PI * 5.0 + 0.4) + 0.06 * sin(latU * PI * 11.0 - prog * 5.0);
+            float eta = waveH * organicHeight * sech2 * edgeGuard * windwardMask * lateralFade * landTaper;
+
+            if (eta > 0.04) {
+                float targetW = max(0.0, seaLevel + eta - b);
+                w = mix(w, max(w, targetW), 0.42);
+
+                float smoothBoost = smoothstep(0.04, 0.55, eta);
+                float celerity = sqrt(9.81 * max(targetW, 3.0));
+                float momFlux = eta * celerity * cellSize * 2.45 * smoothBoost;
+                if (edge == 0)      f.y = max(f.y, momFlux);
+                else if (edge == 1) f.x = max(f.x, momFlux);
+                else if (edge == 2) f.w = max(f.w, momFlux);
+                else                f.z = max(f.z, momFlux);
+                handledByTsunami = true;
+            }
+        }
+
+        // Smooth 8-cell quadratic absorbing sponge rim prevents basin edge reflections & matches outer ocean skirt
+        int rim = 8;
+        int dEdge = min(min(p.x, res - 1 - p.x), min(p.y, res - 1 - p.y));
+        if (dEdge < rim && !handledByTsunami) {
+            float s = clamp(float(rim - dEdge) / float(rim), 0.0, 1.0);
+            float s2 = s * s;
+            w = mix(w, targetSeaW, 0.28 * s2);
+            f *= (1.0 - 0.30 * s2);
+        }
+    }
+
+    // [4] CRYO-LOCK (Calm Sea): smoothly damps violent waves & drains coastal surge while preserving highland lakes/waterfalls
+    if (stillFactor > 0.01) {
+        f *= (1.0 - stillFactor * 0.99);
+        if (!closedBasin) {
+            float coastalMask = 1.0 - smoothstep(seaLevel + 1.8, seaLevel + 4.5, b);
+            float landFilm = (b >= seaLevel) ? 0.14 : 0.0;
+            float excess = max(0.0, w - (targetSeaW + landFilm)) * coastalMask;
+            if (excess > 0.02) {
+                w -= excess * (stillFactor * 0.026);
+            }
+        }
+    }
+
+    w = clamp(w, 0.0, 200.0);
+    imageStore(uWaterH, p, vec4(w, 0.0, 0.0, 0.0));
+    imageStore(uWaterFlux, p, clamp(f, vec4(0.0), vec4(8000.0)));
+}

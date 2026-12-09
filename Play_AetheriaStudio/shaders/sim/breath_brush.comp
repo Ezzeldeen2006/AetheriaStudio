@@ -1,0 +1,221 @@
+#version 460 core
+
+#include "common/types.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(r32f, binding = IMG_SLOT0)    uniform image2D uBedrockH;
+layout(r32f, binding = IMG_SLOT1)    uniform image2D uSandH;
+layout(r32f, binding = IMG_SLOT2)    uniform image2D uWaterH;
+layout(rg32f, binding = IMG_SLOT3)   uniform image2D uLavaHT;
+layout(rgba16f, binding = IMG_SLOT4) uniform image2D uVegFireWet;
+layout(rg16f, binding = IMG_SLOT5)   readonly uniform image2D uObsidian;
+
+struct Particle {
+    vec4 posLife;
+    vec4 velMaxLife;
+    vec4 colorSize;
+    vec4 typeDrag;
+};
+
+layout(std430, binding = SSBO_PARTICLES) buffer ParticleBuffer {
+    Particle uParticles[];
+};
+
+layout(std430, binding = SSBO_PARTICLE_META) buffer ParticleMetaBuffer {
+    uint spawnCursor;
+    uint activeCount;
+    uint reactEventsFrame;
+    uint pad0;
+} uPMeta;
+
+// Shared gameplay & cursor probe SSBO (also expanded in Phase D for village hazards & 64x64 walkability)
+layout(std430, binding = SSBO_PROBES) buffer ProbesBuffer {
+    vec4 cursorSample;        // x = groundH, y = sandH, z = waterH, w = lavaH
+    vec4 villageHazards[4];   // reserved for Phase D (x=water, y=lava, z=fire, w=groundH)
+    uint walkMaskBits[128];   // reserved for Phase D (64x64 = 4096 bits = 128 uint32)
+} uProbes;
+
+uint HashU32(uint x) {
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+float Rand01(inout uint state) {
+    state = HashU32(state);
+    return float(state & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+void EmitStreamParticle(vec3 pos, vec3 vel, float life, vec3 col, float size, float seed) {
+    uint idx = atomicAdd(uPMeta.spawnCursor, 1u) % MAX_PARTICLES;
+    uParticles[idx].posLife    = vec4(pos, life);
+    uParticles[idx].velMaxLife = vec4(vel, life);
+    uParticles[idx].colorSize  = vec4(col, size);
+    uParticles[idx].typeDrag   = vec4(3.0, 0.35, 0.0, seed); // kind=3 -> Breath elemental vortex stream
+}
+
+void main() {
+    int res = int(uFluidGrid.x + 0.5);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= res || p.y >= res) return;
+
+    float worldSize = uFluidGrid.y;
+    float halfSize  = worldSize * 0.5;
+    float cellSize  = uFluidGrid.z;
+    float seaLevel  = uFluidGrid.w;
+    vec2 worldXZ    = vec2(-halfSize + float(p.x) * cellSize, -halfSize + float(p.y) * cellSize);
+
+    vec2 cursorXZ = uBrushPosRad.xy;
+    float radius  = max(uBrushPosRad.z, 2.0);
+    int mode      = int(uBrushPosRad.w + 0.5);     // 0 = probe only, 1 = inhale, 2 = exhale
+    int mat       = int(uBrushMatAmt.x + 0.5);     // 1 = sand, 2 = water, 3 = lava
+    float rate    = uBrushMatAmt.y;                // m/s peak transfer
+    float cTemp   = uBrushMatAmt.z;                // carried lava temp (C)
+    float dt      = uBrushMatAmt.w;                // 1/60s
+
+    // Exact center-cell live GPU cursor probe (single thread writes cursorSample cleanly!)
+    ivec2 centerCell = clamp(ivec2(round(((cursorXZ + vec2(halfSize)) / max(worldSize, 1.0)) * float(res - 1))), ivec2(0), ivec2(res - 1));
+    if (p == centerCell) {
+        float cBed  = imageLoad(uBedrockH, p).r;
+        float cSand = imageLoad(uSandH, p).r;
+        float cWat  = imageLoad(uWaterH, p).r;
+        float cLava = imageLoad(uLavaHT, p).r;
+        uProbes.cursorSample = vec4(cBed + cSand, cSand, cWat, cLava);
+    }
+
+    if (mode == 0 || rate <= 1e-5) return;
+
+    float dist = length(worldXZ - cursorXZ);
+    if (dist >= radius) return;
+
+    float tNorm = 1.0 - (dist / radius);
+    float falloff = tNorm * tNorm * (3.0 - 2.0 * tNorm);
+    float delta = rate * dt * falloff;
+
+    float bed  = imageLoad(uBedrockH, p).r;
+    float sand = imageLoad(uSandH, p).r;
+    float w    = imageLoad(uWaterH, p).r;
+    vec2  lt   = imageLoad(uLavaHT, p).rg;
+    vec4  vfw  = imageLoad(uVegFireWet, p);
+    float obsM = imageLoad(uObsidian, p).r;
+    float digAllow = 1.0 - smoothstep(0.15, 0.55, obsM); // Solid Obsidian requires [5] Meteor to shatter!
+
+    // Protect living colony/village footprints so the player can never accidentally dig under or bury their own huts!
+    float vSafe = 1.0;
+    for (int vi = 0; vi < 4; ++vi) {
+        if (uVillageCenters[vi].z > 0.5) {
+            float dV = length(worldXZ - uVillageCenters[vi].xy);
+            vSafe = min(vSafe, smoothstep(7.5, 13.5, dV));
+        }
+    }
+    float earthDelta = delta * vSafe;
+
+    bool modified = false;
+    vec3 streamCol = vec3(3.2, 2.5, 1.1); // Sand gold
+
+    if (mode == 1) {
+        // INHALE: siphon material from terrain into Breath Orb
+        if (mat == 1) {
+            // Pull mobile sand first; then excavate soft earth/bedrock down to -2.5m so players can carve diversion trenches!
+            float take = min(sand, earthDelta * 1.65);
+            sand -= take;
+            float rem = earthDelta * 1.65 - take;
+            if (rem > 1e-5 && bed > seaLevel - 2.5 && digAllow > 0.02) {
+                float dig = min(bed - (seaLevel - 2.5), rem * 0.72 * digAllow);
+                bed -= dig;
+                take += dig;
+            }
+            if (take > 1e-5) modified = true;
+            streamCol = vec3(1.55, 1.12, 0.42);
+        } else if (mat == 2) {
+            float take = min(w, delta * 1.75);
+            if (take > 1e-5) {
+                w -= take;
+                modified = true;
+            }
+            streamCol = vec3(0.28, 1.25, 1.75);
+        } else if (mat == 3) {
+            float take = min(lt.r, delta * 1.45);
+            if (take > 1e-5) {
+                lt.r -= take;
+                if (lt.r <= 0.002) lt.g = 0.0;
+                modified = true;
+            }
+            streamCol = vec3(2.8, 0.72, 0.08);
+        } else if (mat == 4) {
+            // Fertile Soil: siphon rich earth + organic humus (carves diversion channels down to -2.5m)
+            float take = min(sand, earthDelta * 1.65);
+            sand -= take;
+            float rem = earthDelta * 1.65 - take;
+            if (rem > 1e-5 && bed > seaLevel - 2.5 && digAllow > 0.02) {
+                float dig = min(bed - (seaLevel - 2.5), rem * 0.65 * digAllow);
+                bed -= dig;
+                take += dig;
+            }
+            vfw.r = max(0.0, vfw.r - earthDelta * 0.45);
+            if (take > 1e-5) modified = true;
+            streamCol = vec3(0.45, 1.35, 0.42);
+        }
+    } else if (mode == 2) {
+        // EXHALE: pour carried material smoothly from Breath Orb onto terrain!
+        if (mat == 1) {
+            sand = clamp(sand + earthDelta * 1.85, 0.0, 32.0);
+            vfw.a = max(0.0, vfw.a - earthDelta * 0.5);
+            if (earthDelta > 1e-5) modified = true;
+            streamCol = vec3(1.55, 1.12, 0.42);
+        } else if (mat == 2) {
+            w = clamp(w + delta * 1.85, 0.0, 200.0);
+            vfw.b = clamp(vfw.b + delta * 2.0, 0.0, 1.0);
+            vfw.g = max(0.0, vfw.g - delta * 3.5); // Water extinguishes wildfire!
+            modified = true;
+            streamCol = vec3(0.28, 1.25, 1.75);
+        } else if (mat == 3) {
+            float addL = earthDelta * 1.45;
+            if (addL > 1e-5) {
+                float hNew = lt.r + addL;
+                float pourTemp = max(cTemp, 1080.0);
+                lt.g = (lt.r * lt.g + addL * pourTemp) / max(hNew, 1e-5);
+                lt.r = clamp(hNew, 0.0, 40.0);
+                modified = true;
+            }
+            streamCol = vec3(2.8, 0.72, 0.08);
+        } else if (mat == 4) {
+            // Pour Fertile Soil: builds terrain AND immediately blooms lush emerald flora!
+            sand = clamp(sand + earthDelta * 1.75, 0.0, 32.0);
+            vfw.r = clamp(vfw.r + delta * 1.40, 0.0, 1.0);
+            vfw.b = clamp(vfw.b + delta * 0.90, 0.0, 1.0);
+            vfw.a = max(0.0, vfw.a - delta * 0.80);
+            modified = true;
+            streamCol = vec3(0.45, 1.35, 0.42);
+        }
+    }
+
+    if (modified) {
+        imageStore(uBedrockH, p, vec4(bed, 0.0, 0.0, 0.0));
+        imageStore(uSandH, p, vec4(sand, 0.0, 0.0, 0.0));
+        imageStore(uWaterH, p, vec4(w, 0.0, 0.0, 0.0));
+        imageStore(uLavaHT, p, vec4(lt, 0.0, 0.0));
+        imageStore(uVegFireWet, p, vfw);
+
+        // Emit crisp individual spiraling grains/droplets/embers around the 3D vortex (never a white blob!)
+        uint rng = uint(p.x) * 1973u + uint(p.y) * 9277u + uint(uFluidTsunamiWave.w * 60.0) * 17117u + 37u;
+        if (Rand01(rng) < 0.032 * falloff) {
+            float surfY = bed + sand + max(w, lt.r);
+            vec3 groundPt = vec3(worldXZ.x, surfY + 0.35, worldXZ.y);
+            vec3 orbPt    = vec3(cursorXZ.x, surfY + 8.6, cursorXZ.y);
+            vec3 swirl    = vec3(-(worldXZ.y - cursorXZ.y), 0.0, (worldXZ.x - cursorXZ.x)) * 1.45;
+            if (mode == 1) {
+                vec3 vel = (orbPt - groundPt) * 2.15 + swirl;
+                EmitStreamParticle(groundPt, vel, 0.52 + Rand01(rng) * 0.25, streamCol, 0.24 + Rand01(rng) * 0.24, Rand01(rng));
+            } else {
+                vec3 startPt = orbPt + vec3((Rand01(rng) - 0.5) * 2.4, (Rand01(rng) - 0.5) * 1.1, (Rand01(rng) - 0.5) * 2.4);
+                vec3 vel = (groundPt - startPt) * 2.30 - swirl * 0.35;
+                EmitStreamParticle(startPt, vel, 0.45 + Rand01(rng) * 0.22, streamCol, 0.28 + Rand01(rng) * 0.26, Rand01(rng));
+            }
+        }
+    }
+}

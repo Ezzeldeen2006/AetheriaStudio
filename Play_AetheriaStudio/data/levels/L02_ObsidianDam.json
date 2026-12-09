@@ -1,0 +1,37 @@
+{
+  "id": "L02",
+  "name": "The Obsidian Dam",
+  "archetype": "cove",
+  "subtitle": "ACT I: A.E.G.I.S. destabilizes the central vent. Quench the magma surges into permanent basalt seawalls.",
+  "tip": "Pour ocean water or cast [1] Petrify across the central gorge to forge an Obsidian dam before magma reaches the outpost!",
+  "seed": 107,
+  "duration_sec": 80.0,
+  "sun_azimuth": 55.0,
+  "sun_elevation_start": 24.0,
+  "sun_elevation_end": 12.0,
+  "target_veg_pct": 34.0,
+  "require_totem_link": true,
+  "powers": {
+    "petrify": 3,
+    "rain": 3,
+    "uplift": 3,
+    "still": 2,
+    "meteor": 1
+  },
+  "disasters": [
+    {
+      "time_sec": 16.0,
+      "kind": "eruption",
+      "strength": 8.5,
+      "duration_sec": 20.0,
+      "label": "First Magma Surge"
+    },
+    {
+      "time_sec": 50.0,
+      "kind": "eruption",
+      "strength": 9.5,
+      "duration_sec": 22.0,
+      "label": "Major Caldera Breach"
+    }
+  ]
+}

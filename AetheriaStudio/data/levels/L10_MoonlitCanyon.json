@@ -1,0 +1,45 @@
+{
+  "id": "L10",
+  "name": "Moonlit Canyon",
+  "archetype": "canyon",
+  "subtitle": "ACT III: Starlight glints off storm-swollen waterfalls as orbital cinder flares ignite the terraced mesa.",
+  "tip": "Cast [2] Rainstorm over burning valleys and guide Colony Pathfinders across the canyon gorge to link the Relays!",
+  "seed": 1010,
+  "duration_sec": 95.0,
+  "sun_azimuth": 55.0,
+  "sun_elevation_start": -9.0,
+  "sun_elevation_end": 4.0,
+  "target_veg_pct": 38.0,
+  "require_totem_link": true,
+  "powers": {
+    "petrify": 3,
+    "rain": 4,
+    "uplift": 2,
+    "still": 1,
+    "meteor": 2
+  },
+  "disasters": [
+    {
+      "time_sec": 16.0,
+      "kind": "wildfire",
+      "strength": 27.0,
+      "x": -36.0,
+      "z": 42.0,
+      "label": "Mesa Cinder Wildfire"
+    },
+    {
+      "time_sec": 32.0,
+      "kind": "eruption",
+      "strength": 9.0,
+      "duration_sec": 22.0,
+      "label": "Dawn Gorge Eruption"
+    },
+    {
+      "time_sec": 66.0,
+      "kind": "tsunami",
+      "strength": 12.0,
+      "edge": "east",
+      "label": "Eastern Tidal Surge"
+    }
+  ]
+}

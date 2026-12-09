@@ -1,0 +1,38 @@
+# Build artifacts & IDE caches
+build/
+build-*/
+AetheriaStudio/build/
+AetheriaStudio/build-*/
+out/
+.vs/
+.vscode/
+*.user
+*.suo
+*.pdb
+*.ilk
+*.obj.tmp
+CMakeUserPresets.json
+
+# Runtime user saves & ImGui layout state
+imgui.ini
+**/imgui.ini
+save_progress.json
+**/save_progress.json
+aetheria_story.json
+**/aetheria_story.json
+profile_save.json
+**/profile_save.json
+
+# OS / Python scratch
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
+*.log
+
+# Local assistant notes
+AGENTS.md
+GEMINI.md
+**/AGENTS.md
+**/GEMINI.md
+AetheriaStudio_Presentation_Guide.md

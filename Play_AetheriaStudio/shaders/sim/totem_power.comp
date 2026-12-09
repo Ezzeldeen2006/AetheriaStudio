@@ -1,0 +1,198 @@
+#version 460 core
+
+#include "common/types.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(r32f, binding = IMG_SLOT0)    uniform image2D uBedrockH;
+layout(r32f, binding = IMG_SLOT1)    uniform image2D uWaterH;
+layout(rgba32f, binding = IMG_SLOT2) uniform image2D uWaterFlux;
+layout(rg32f, binding = IMG_SLOT3)   uniform image2D uLavaHT;
+layout(rg16f, binding = IMG_SLOT4)   uniform image2D uObsidian;
+layout(rgba16f, binding = IMG_SLOT5) uniform image2D uVegFireWet;
+layout(r32f, binding = IMG_SLOT6)    uniform image2D uSandH;
+
+struct Particle {
+    vec4 posLife;
+    vec4 velMaxLife;
+    vec4 colorSize;
+    vec4 typeDrag;
+};
+
+layout(std430, binding = SSBO_PARTICLES) buffer ParticleBuffer {
+    Particle uParticles[];
+};
+
+layout(std430, binding = SSBO_PARTICLE_META) buffer ParticleMetaBuffer {
+    uint spawnCursor;
+    uint activeCount;
+    uint reactEventsFrame;
+    uint pad0;
+} uPMeta;
+
+uint HashU32(uint x) {
+    x ^= x >> 16u; x *= 0x7feb352du; x ^= x >> 15u; x *= 0x846ca68bu; x ^= x >> 16u;
+    return x;
+}
+
+float Rand01(inout uint s) {
+    s = HashU32(s);
+    return float(s & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+void EmitPowerParticle(vec3 pos, vec3 vel, float life, vec3 col, float size, float kind, float seed) {
+    uint idx = atomicAdd(uPMeta.spawnCursor, 1u) % MAX_PARTICLES;
+    uParticles[idx].posLife    = vec4(pos, life);
+    uParticles[idx].velMaxLife = vec4(vel, life);
+    uParticles[idx].colorSize  = vec4(col, size);
+    uParticles[idx].typeDrag   = vec4(kind, 0.45, 2.0, seed);
+}
+
+void main() {
+    int res = int(uFluidGrid.x + 0.5);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= res || p.y >= res) return;
+
+    // uBrushPosRad = (worldX, worldZ, radius, powerId)
+    // powerId: 3 = Petrify, 4 = Rainstorm, 5 = Uplift, 6 = Still Water, 7 = Ignite Wildfire
+    int powerId = int(uBrushPosRad.w + 0.5);
+    if (powerId < 3) return;
+
+    float halfSize = uFluidGrid.y * 0.5;
+    float cellSize = uFluidGrid.z;
+    float seaLevel = uFluidGrid.w;
+    vec2 worldXZ   = vec2(-halfSize + float(p.x) * cellSize, -halfSize + float(p.y) * cellSize);
+    vec2 centerXZ  = uBrushPosRad.xy;
+    float radius   = max(uBrushPosRad.z, 6.0);
+    float dist     = length(worldXZ - centerXZ);
+
+    uint rng = uint(p.x) * 4129u + uint(p.y) * 9137u + uint(uFluidTsunamiWave.w * 60.0) * 131u + uint(powerId) * 977u;
+
+    if (powerId == 6) {
+        // [4] CRYO-LOCK (Calm Sea): halts ocean/tsunami momentum & subsides coastal surge WITHOUT draining highland lakes/waterfalls!
+        imageStore(uWaterFlux, p, vec4(0.0));
+        float bed0  = imageLoad(uBedrockH, p).r + imageLoad(uSandH, p).r;
+        float w0    = imageLoad(uWaterH, p).r;
+        float coastalMask = 1.0 - smoothstep(seaLevel + 1.8, seaLevel + 4.5, bed0);
+        float seaW  = max(0.0, seaLevel - bed0);
+        float landFilm = (bed0 >= seaLevel) ? 0.14 : 0.0;
+        float excess = max(0.0, w0 - (seaW + landFilm)) * coastalMask;
+        if (excess > 0.05) {
+            float landRelief = smoothstep(-0.6, 0.8, bed0 - seaLevel);
+            float trimFrac = mix(0.28, 0.55, landRelief) * smoothstep(0.05, 1.2, excess);
+            imageStore(uWaterH, p, vec4(max(0.0, w0 - excess * trimFrac), 0.0, 0.0, 0.0));
+        }
+        return;
+    }
+
+    if (dist >= radius) return;
+    float fall = 1.0 - smoothstep(0.0, radius, dist);
+
+    float bed  = imageLoad(uBedrockH, p).r;
+    float sand = imageLoad(uSandH, p).r;
+    float surfGround = bed + sand;
+    float w    = imageLoad(uWaterH, p).r;
+    vec2  lt   = imageLoad(uLavaHT, p).rg;
+    vec2  obs  = imageLoad(uObsidian, p).rg;
+    vec4  vfw  = imageLoad(uVegFireWet, p);
+
+    if (powerId == 3) {
+        // [1] PETRIFY: instantly freezes molten lava in radius into permanent raised obsidian stone!
+        if (lt.r > 0.005) {
+            bed = min(bed + lt.r * 1.45, 125.0);
+            obs.r = clamp(obs.r + lt.r * 2.5 + 0.55 * fall, 0.0, 1.0);
+            obs.g = max(obs.g, 0.85 * fall);
+            lt = vec2(0.0);
+            if (Rand01(rng) < 0.08) {
+                EmitPowerParticle(vec3(worldXZ.x, surfGround + 0.8, worldXZ.y), vec3((Rand01(rng)-0.5)*4.0, 7.0+Rand01(rng)*6.0, (Rand01(rng)-0.5)*4.0),
+                                  1.6, vec3(0.75, 0.90, 1.0), 1.8, 0.0, Rand01(rng));
+            }
+        }
+    } else if (powerId == 4) {
+        // [2] RAINSTORM: douses wildfires, cools magma, replenishes lush moisture without flooding flat terraces!
+        w = clamp(w + 0.16 * fall, 0.0, 200.0);
+        vfw.g = 0.0; // Instantly extinguishes fire!
+        vfw.b = clamp(vfw.b + 0.95 * fall, 0.0, 1.0);
+        vfw.a = max(0.0, vfw.a - 0.55 * fall);
+        if (lt.r > 0.01) {
+            lt.g = max(420.0, lt.g - 380.0 * fall);
+        }
+        if (Rand01(rng) < 0.016 * fall) {
+            EmitPowerParticle(vec3(worldXZ.x, surfGround + w + 18.0, worldXZ.y), vec3(0.0, -14.0, 0.0),
+                              1.1, vec3(0.55, 1.8, 2.8), 0.35, 3.0, Rand01(rng));
+        }
+    } else if (powerId == 5) {
+        // [3] UPLIFT: raises permanent craggy volcanic basalt seawall / ridge (protects village foundations from burial!)
+        float vSafe = 1.0;
+        for (int vi = 0; vi < 4; ++vi) {
+            if (uVillageCenters[vi].z > 0.5) {
+                vSafe *= smoothstep(9.5, 16.5, length(worldXZ - uVillageCenters[vi].xy));
+            }
+        }
+        float lift = 5.8 * fall * fall * vSafe;
+        bed = min(bed + lift, 125.0);
+        obs.r = clamp(max(obs.r, 0.22 * fall * vSafe), 0.0, 1.0);
+        if (Rand01(rng) < 0.035 * fall) {
+            EmitPowerParticle(vec3(worldXZ.x, surfGround + 0.5, worldXZ.y), vec3((Rand01(rng)-0.5)*6.0, 8.5+Rand01(rng)*7.0, (Rand01(rng)-0.5)*6.0),
+                              1.4, vec3(0.45, 0.40, 0.36), 2.1, 0.0, Rand01(rng));
+        }
+    } else if (powerId == 7) {
+        // DISASTER: Ignite Wildfire cluster on dry land/sand/thatch!
+        if (surfGround > seaLevel + 0.5 && w < 0.08) {
+            vfw.r = max(vfw.r, 0.55 * fall);
+            vfw.g = max(vfw.g, clamp(0.95 * fall, 0.0, 1.0));
+            vfw.b = 0.0;
+        }
+    } else if (powerId == 8) {
+        // [5] METEOR / DAM-BREAKER: carves explosive crater through BOTH sand and bedrock, shatters Obsidian dams (protects villages!)
+        float vSafe = 1.0;
+        for (int vi = 0; vi < 4; ++vi) {
+            if (uVillageCenters[vi].z > 0.5) {
+                vSafe *= smoothstep(10.0, 17.0, length(worldXZ - uVillageCenters[vi].xy));
+            }
+        }
+        float carve = 6.8 * fall * fall * vSafe;
+        float sandTake = min(sand, carve);
+        sand = max(0.0, sand - sandTake);
+        bed  = max(bed - (carve - sandTake), -10.5);
+        obs.r = max(0.0, obs.r - 1.2 * fall);
+        obs.g = max(obs.g, 4.0 * fall * (1.0 - fall) * 0.95);
+        vfw.r = max(0.0, vfw.r - 0.8 * fall);
+        vfw.a = clamp(vfw.a + 0.9 * fall, 0.0, 1.0);
+        if (Rand01(rng) < 0.10 * fall) {
+            vec2 outDir = (dist > 0.5) ? normalize(worldXZ - centerXZ) : vec2(1.0, 0.0);
+            float spd = 8.0 + Rand01(rng) * 14.0;
+            EmitPowerParticle(
+                vec3(worldXZ.x, bed + sand + 0.8, worldXZ.y),
+                vec3(outDir.x * spd, 12.0 + Rand01(rng) * 14.0, outDir.y * spd),
+                1.9, vec3(7.5, 2.2, 0.35), 2.4, 1.0, Rand01(rng));
+        }
+        if (Rand01(rng) < 0.05 * fall) {
+            EmitPowerParticle(
+                vec3(worldXZ.x, bed + sand + 1.5, worldXZ.y),
+                vec3((Rand01(rng) - 0.5) * 9.0, 8.0 + Rand01(rng) * 8.0, (Rand01(rng) - 0.5) * 9.0),
+                2.8, vec3(0.42, 0.38, 0.36), 4.2, 0.0, Rand01(rng));
+        }
+    } else if (powerId == 9) {
+        // TOTEM AWAKENED OASIS BLOOM: grows lush green jungle & damp fertile soil around newly founded village!
+        if (surfGround > seaLevel + 0.4) {
+            vfw.r = max(vfw.r, 0.92 * fall);
+            vfw.b = max(vfw.b, 0.65 * fall);
+            vfw.g = 0.0;
+            vfw.a = max(0.0, vfw.a - 0.8 * fall);
+            if (Rand01(rng) < 0.04 * fall) {
+                EmitPowerParticle(
+                    vec3(worldXZ.x, surfGround + 1.0, worldXZ.y),
+                    vec3((Rand01(rng) - 0.5) * 3.0, 4.5 + Rand01(rng) * 4.0, (Rand01(rng) - 0.5) * 3.0),
+                    1.6, vec3(0.35, 1.85, 0.65), 1.4, 0.0, Rand01(rng));
+            }
+        }
+    }
+
+    imageStore(uBedrockH, p, vec4(bed, 0.0, 0.0, 0.0));
+    imageStore(uSandH, p, vec4(sand, 0.0, 0.0, 0.0));
+    imageStore(uWaterH, p, vec4(w, 0.0, 0.0, 0.0));
+    imageStore(uLavaHT, p, vec4(lt, 0.0, 0.0));
+    imageStore(uObsidian, p, vec4(obs, 0.0, 0.0));
+    imageStore(uVegFireWet, p, vfw);
+}

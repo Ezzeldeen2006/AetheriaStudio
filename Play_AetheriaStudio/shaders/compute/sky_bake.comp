@@ -1,0 +1,32 @@
+#version 460 core
+
+#include "common/types.glsl"
+#include "common/pbr.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(rgba16f, binding = IMG_SLOT0) writeonly uniform imageCube uSkyCube;
+
+vec3 CubeFaceDir(uint face, vec2 uv) {
+    vec2 p = uv * 2.0 - 1.0;
+    if (face == 0u) return normalize(vec3( 1.0, -p.y, -p.x));
+    if (face == 1u) return normalize(vec3(-1.0, -p.y,  p.x));
+    if (face == 2u) return normalize(vec3( p.x,  1.0,  p.y));
+    if (face == 3u) return normalize(vec3( p.x, -1.0, -p.y));
+    if (face == 4u) return normalize(vec3( p.x, -p.y,  1.0));
+    return normalize(vec3(-p.x, -p.y, -1.0));
+}
+
+void main() {
+    ivec2 sz = imageSize(uSkyCube);
+    ivec3 gid = ivec3(gl_GlobalInvocationID);
+    if (gid.x >= sz.x || gid.y >= sz.y || gid.z >= 6) return;
+
+    vec2 uv = (vec2(gid.xy) + 0.5) / vec2(sz);
+    vec3 dir = CubeFaceDir(uint(gid.z), uv);
+    vec3 sunDir = normalize(uSunDirIntensity.xyz);
+    vec3 sky = EvaluateProceduralSky(dir, sunDir, uSkyZenith.rgb, uSkyHorizon.rgb, uGroundAmbient.rgb);
+    // Clamp extreme sun disc peak inside IBL to prevent specular fireflies while keeping crisp glint
+    sky = min(sky, vec3(12.0));
+    imageStore(uSkyCube, gid, vec4(sky, 1.0));
+}

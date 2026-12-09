@@ -1,0 +1,104 @@
+#version 460 core
+
+#include "common/types.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(r32f, binding = IMG_SLOT0)    readonly uniform image2D uWaterH;
+layout(rgba32f, binding = IMG_SLOT1) readonly uniform image2D uFlux;
+layout(rg16f, binding = IMG_SLOT2)   readonly uniform image2D uWaterVel;
+layout(rg32f, binding = IMG_SLOT3)   readonly uniform image2D uLavaHT;
+layout(rg16f, binding = IMG_SLOT4)   readonly uniform image2D uObsidian;
+layout(rgba16f, binding = IMG_SLOT5) readonly uniform image2D uVegFireWet;
+
+layout(std430, binding = SSBO_SIM_METRICS) buffer SimMetricsBuffer {
+    uint volumeLo;
+    uint volumeHi;
+    uint wetCellCount;
+    uint nanCellCount;
+    uint maxDepthMm;
+    uint maxSpeedMm;
+    uint lavaVolLiters;
+    uint obsidianCells;
+    uint fireCells;
+    uint vegCells;
+    uint reactEvents;
+    uint pad0;
+} uMetrics;
+
+layout(std430, binding = SSBO_PARTICLE_META) readonly buffer ParticleMetaBuffer {
+    uint spawnCursor;
+    uint activeCount;
+    uint reactEventsFrame;
+    uint pad0;
+} uPMeta;
+
+shared uint sVolSum;
+shared uint sWetCount;
+shared uint sNanCount;
+shared uint sMaxDepthMm;
+shared uint sMaxSpeedMm;
+shared uint sLavaVol;
+shared uint sObsCount;
+shared uint sFireCount;
+shared uint sVegCount;
+
+void main() {
+    uint localIdx = gl_LocalInvocationIndex;
+    if (localIdx == 0u) {
+        sVolSum = 0u; sWetCount = 0u; sNanCount = 0u;
+        sMaxDepthMm = 0u; sMaxSpeedMm = 0u;
+        sLavaVol = 0u; sObsCount = 0u; sFireCount = 0u; sVegCount = 0u;
+    }
+    barrier();
+
+    int res = int(uFluidGrid.x + 0.5);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x < res && p.y < res) {
+        float cellArea = uFluidGrid.z * uFluidGrid.z;
+        float w  = imageLoad(uWaterH, p).r;
+        vec4  f  = imageLoad(uFlux, p);
+        vec2  v  = imageLoad(uWaterVel, p).rg;
+        vec2  lt = imageLoad(uLavaHT, p).rg;
+        vec2  ob = imageLoad(uObsidian, p).rg;
+        vec4  vf = imageLoad(uVegFireWet, p);
+
+        bool bad = isnan(w) || isinf(w) || any(isnan(f)) || any(isinf(f)) ||
+                   any(isnan(v)) || any(isinf(v)) || any(isnan(lt)) || any(isinf(lt));
+        if (bad) {
+            atomicAdd(sNanCount, 1u);
+        } else {
+            uint volU = uint(clamp(round(max(w, 0.0) * cellArea * 10000.0), 0.0, 100000000.0));
+            atomicAdd(sVolSum, volU);
+            if (w > 0.015) atomicAdd(sWetCount, 1u);
+            atomicMax(sMaxDepthMm, uint(clamp(w * 1000.0, 0.0, 200000.0)));
+            atomicMax(sMaxSpeedMm, uint(clamp(length(v) * 1000.0, 0.0, 50000.0)));
+
+            if (lt.r > 0.005) {
+                atomicAdd(sLavaVol, uint(clamp(round(lt.r * cellArea * 1000.0), 0.0, 10000000.0)));
+            }
+            if (ob.r > 0.25) atomicAdd(sObsCount, 1u);
+            if (vf.g > 0.08) atomicAdd(sFireCount, 1u);
+            if (vf.r > 0.25) atomicAdd(sVegCount, 1u);
+        }
+    }
+    barrier();
+
+    if (localIdx == 0u) {
+        if (sVolSum > 0u) {
+            uint prev = atomicAdd(uMetrics.volumeLo, sVolSum);
+            if (prev + sVolSum < prev) atomicAdd(uMetrics.volumeHi, 1u);
+        }
+        if (sWetCount > 0u)   atomicAdd(uMetrics.wetCellCount, sWetCount);
+        if (sNanCount > 0u)   atomicAdd(uMetrics.nanCellCount, sNanCount);
+        if (sMaxDepthMm > 0u) atomicMax(uMetrics.maxDepthMm, sMaxDepthMm);
+        if (sMaxSpeedMm > 0u) atomicMax(uMetrics.maxSpeedMm, sMaxSpeedMm);
+        if (sLavaVol > 0u)    atomicAdd(uMetrics.lavaVolLiters, sLavaVol);
+        if (sObsCount > 0u)   atomicAdd(uMetrics.obsidianCells, sObsCount);
+        if (sFireCount > 0u)  atomicAdd(uMetrics.fireCells, sFireCount);
+        if (sVegCount > 0u)   atomicAdd(uMetrics.vegCells, sVegCount);
+        if (gl_WorkGroupID.x == 0u && gl_WorkGroupID.y == 0u) {
+            uMetrics.reactEvents = uPMeta.reactEventsFrame;
+        }
+    }
+}

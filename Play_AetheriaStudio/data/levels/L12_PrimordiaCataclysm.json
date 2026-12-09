@@ -1,0 +1,59 @@
+{
+  "id": "L12",
+  "name": "Veridia Cataclysm",
+  "archetype": "citadel",
+  "subtitle": "ACT III FINALE: A.E.G.I.S.'s final Purge Protocol - twin eruptions, wildfire, and double mega-tsunamis around the Citadel.",
+  "tip": "Combine all 5 Geo-Core Techs [1-5] with rapid terrain sculpting and Relay synchronization to save Veridia forever!",
+  "seed": 1212,
+  "duration_sec": 116.0,
+  "sun_azimuth": 48.0,
+  "sun_elevation_start": 20.0,
+  "sun_elevation_end": -10.0,
+  "target_veg_pct": 40.0,
+  "require_totem_link": true,
+  "powers": {
+    "petrify": 4,
+    "rain": 3,
+    "uplift": 3,
+    "still": 2,
+    "meteor": 3
+  },
+  "disasters": [
+    {
+      "time_sec": 16.0,
+      "kind": "eruption",
+      "strength": 10.5,
+      "duration_sec": 24.0,
+      "label": "Cataclysm Eruption I"
+    },
+    {
+      "time_sec": 38.0,
+      "kind": "tsunami",
+      "strength": 13.5,
+      "edge": "south",
+      "label": "Southern Mega-Tsunami"
+    },
+    {
+      "time_sec": 60.0,
+      "kind": "wildfire",
+      "strength": 29.7,
+      "x": 84.0,
+      "z": 39.0,
+      "label": "Citadel Inferno"
+    },
+    {
+      "time_sec": 76.0,
+      "kind": "eruption",
+      "strength": 10.5,
+      "duration_sec": 24.0,
+      "label": "Cataclysm Eruption II"
+    },
+    {
+      "time_sec": 94.0,
+      "kind": "tsunami",
+      "strength": 14.0,
+      "edge": "west",
+      "label": "Western Mega-Tsunami"
+    }
+  ]
+}

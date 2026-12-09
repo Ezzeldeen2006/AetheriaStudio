@@ -1,0 +1,44 @@
+{
+  "id": "L09",
+  "name": "Tidal Atoll",
+  "archetype": "atoll",
+  "subtitle": "ACT II: Three directional mega-tsunamis assault an exposed coral atoll from North, South, and West.",
+  "tip": "Raise protective [3] Uplift basalt reefs along the outer coral ring and save [4] Cryo-Lock for the 14m surge!",
+  "seed": 909,
+  "duration_sec": 95.0,
+  "sun_azimuth": 38.0,
+  "sun_elevation_start": 28.0,
+  "sun_elevation_end": 14.0,
+  "target_veg_pct": 34.0,
+  "require_totem_link": true,
+  "powers": {
+    "petrify": 2,
+    "rain": 2,
+    "uplift": 4,
+    "still": 2,
+    "meteor": 1
+  },
+  "disasters": [
+    {
+      "time_sec": 16.0,
+      "kind": "tsunami",
+      "strength": 13.0,
+      "edge": "south",
+      "label": "Southern Atoll Breaker"
+    },
+    {
+      "time_sec": 42.0,
+      "kind": "tsunami",
+      "strength": 13.5,
+      "edge": "west",
+      "label": "Western Reef Surge"
+    },
+    {
+      "time_sec": 70.0,
+      "kind": "tsunami",
+      "strength": 14.0,
+      "edge": "north",
+      "label": "Northern Ocean Wall"
+    }
+  ]
+}

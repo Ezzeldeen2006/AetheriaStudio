@@ -1,0 +1,44 @@
+{
+  "id": "L08",
+  "name": "Crater Citadel",
+  "archetype": "citadel",
+  "subtitle": "ACT II: Three colony outposts cling to a drowned caldera rim as A.E.G.I.S. overloads the central magma core.",
+  "tip": "Click the live Radar Minimap to jump between all 3 Rim Outposts! Use [5] Meteor to breach obsidian blockages.",
+  "seed": 888,
+  "duration_sec": 100.0,
+  "sun_azimuth": 48.0,
+  "sun_elevation_start": 24.0,
+  "sun_elevation_end": -4.0,
+  "target_veg_pct": 38.0,
+  "require_totem_link": true,
+  "powers": {
+    "petrify": 3,
+    "rain": 3,
+    "uplift": 3,
+    "still": 2,
+    "meteor": 2
+  },
+  "disasters": [
+    {
+      "time_sec": 16.0,
+      "kind": "eruption",
+      "strength": 10.0,
+      "duration_sec": 24.0,
+      "label": "Citadel Core Eruption"
+    },
+    {
+      "time_sec": 42.0,
+      "kind": "tsunami",
+      "strength": 12.0,
+      "edge": "south",
+      "label": "Southern Mega-Tsunami"
+    },
+    {
+      "time_sec": 72.0,
+      "kind": "tsunami",
+      "strength": 12.0,
+      "edge": "west",
+      "label": "Western Mega-Tsunami"
+    }
+  ]
+}

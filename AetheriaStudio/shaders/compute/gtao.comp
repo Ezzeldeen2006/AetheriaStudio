@@ -1,0 +1,82 @@
+#version 460 core
+
+#include "common/types.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = TEX_G_DEPTH)  uniform sampler2D uGDepth;
+layout(binding = TEX_G_NORMAL) uniform sampler2D uGNormal;
+layout(r8, binding = IMG_SLOT0) writeonly uniform image2D uGtaoRaw;
+
+const float PI = 3.14159265359;
+
+float InterleavedGradientNoise(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+vec3 ReconstructViewPos(vec2 uv, float ndcDepth) {
+    vec4 clip = vec4(uv * 2.0 - 1.0, ndcDepth, 1.0);
+    vec4 wp = uInvViewProj * clip;
+    vec3 worldPos = wp.xyz / wp.w;
+    return (uView * vec4(worldPos, 1.0)).xyz;
+}
+
+void main() {
+    ivec2 sz = imageSize(uGtaoRaw);
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= sz.x || px.y >= sz.y) return;
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(sz);
+    float d0 = texture(uGDepth, uv).r;
+    if (d0 <= 1e-6) {
+        imageStore(uGtaoRaw, px, vec4(1.0));
+        return;
+    }
+
+    vec3 viewPos = ReconstructViewPos(uv, d0);
+    vec3 rawN = texture(uGNormal, uv).rgb;
+    float nLen = length(rawN);
+    vec3 worldN = (nLen > 1e-4) ? (rawN / nLen) : vec3(0.0, 1.0, 0.0);
+    vec3 viewRawN = mat3(uView) * worldN;
+    float vnLen = length(viewRawN);
+    vec3 viewN = (vnLen > 1e-4) ? (viewRawN / vnLen) : vec3(0.0, 0.0, 1.0);
+    float dist = max(-viewPos.z, 0.5);
+
+    // Screen-space radius scaled gently by camera distance so contact shadows stay tight on huts, trees, & cliffs
+    float worldRadius = clamp(dist * 0.045, 1.4, 7.5);
+    float screenRadius = clamp((worldRadius * uProj[1][1]) / dist, 0.006, 0.045);
+
+    float randAngle = InterleavedGradientNoise(vec2(px)) * 2.0 * PI;
+    float occ = 0.0;
+    const int kDirs = 6;
+    const int kSteps = 3;
+
+    for (int d = 0; d < kDirs; ++d) {
+        float ang = randAngle + (float(d) / float(kDirs)) * 2.0 * PI;
+        vec2 dir = vec2(cos(ang), sin(ang)) * vec2(float(sz.y) / max(float(sz.x), 1.0), 1.0);
+
+        float maxHorizon = 0.0;
+        for (int s = 1; s <= kSteps; ++s) {
+            float frac = (float(s) - 0.3) / float(kSteps);
+            vec2 suv = uv + dir * (screenRadius * frac);
+            if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) continue;
+
+            float sd = texture(uGDepth, suv).r;
+            if (sd <= 1e-6) continue;
+
+            vec3 sPos = ReconstructViewPos(suv, sd);
+            vec3 delta = sPos - viewPos;
+            float lenSq = dot(delta, delta);
+            if (lenSq < 1e-4) continue;
+
+            float len = sqrt(lenSq);
+            float nDotD = dot(viewN, delta / len);
+            float falloff = 1.0 - smoothstep(worldRadius * 0.35, worldRadius * 1.15, len);
+            maxHorizon = max(maxHorizon, max(nDotD - 0.14, 0.0) * falloff);
+        }
+        occ += maxHorizon;
+    }
+
+    float ao = 1.0 - clamp((occ / float(kDirs)) * 1.35, 0.0, 0.82);
+    imageStore(uGtaoRaw, px, vec4(ao, 0.0, 0.0, 1.0));
+}

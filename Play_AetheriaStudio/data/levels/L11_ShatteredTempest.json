@@ -1,0 +1,52 @@
+{
+  "id": "L11",
+  "name": "Shattered Tempest",
+  "archetype": "shattered",
+  "subtitle": "ACT III: Directorate Purge escalates - wildfires, magma vents, and twin tidal walls strike all four islands.",
+  "tip": "Combine [1] Petrify + [2] Rainstorm + [6] Colony Overdrive to keep Veridia's outposts standing until the storm breaks!",
+  "seed": 1111,
+  "duration_sec": 108.0,
+  "sun_azimuth": 62.0,
+  "sun_elevation_start": 16.0,
+  "sun_elevation_end": -6.0,
+  "target_veg_pct": 36.0,
+  "require_totem_link": true,
+  "powers": {
+    "petrify": 3,
+    "rain": 3,
+    "uplift": 3,
+    "still": 2,
+    "meteor": 2
+  },
+  "disasters": [
+    {
+      "time_sec": 16.0,
+      "kind": "eruption",
+      "strength": 9.5,
+      "duration_sec": 24.0,
+      "label": "Sea-Mount Eruption"
+    },
+    {
+      "time_sec": 40.0,
+      "kind": "wildfire",
+      "strength": 27.0,
+      "x": 78.0,
+      "z": 30.0,
+      "label": "East Island Inferno"
+    },
+    {
+      "time_sec": 62.0,
+      "kind": "tsunami",
+      "strength": 13.5,
+      "edge": "south",
+      "label": "Southern Cataclysm Wave"
+    },
+    {
+      "time_sec": 86.0,
+      "kind": "tsunami",
+      "strength": 13.5,
+      "edge": "west",
+      "label": "Western Cataclysm Wave"
+    }
+  ]
+}

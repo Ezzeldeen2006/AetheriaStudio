@@ -1,0 +1,196 @@
+#version 460 core
+
+#include "common/types.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(r32f, binding = IMG_SLOT0)    uniform image2D uBedrockH;
+layout(r32f, binding = IMG_SLOT1)    readonly uniform image2D uSandH;
+layout(r32f, binding = IMG_SLOT2)    uniform image2D uWaterH;
+layout(rg32f, binding = IMG_SLOT3)   uniform image2D uLavaHT;
+layout(rg16f, binding = IMG_SLOT4)   uniform image2D uObsidian;
+layout(rg16f, binding = IMG_SLOT5)   readonly uniform image2D uWaterVel;
+layout(rgba16f, binding = IMG_SLOT6) uniform image2D uVegFireWet;
+
+struct Particle {
+    vec4 posLife;     // xyz = worldPos, w = life remaining
+    vec4 velMaxLife;  // xyz = velocity, w = maxLife
+    vec4 colorSize;   // rgb = linear color/emission, w = baseSize
+    vec4 typeDrag;    // x = kind(0=steam,1=ember,2=spray,3=breath,4=fire), y = drag, z = gravity, w = seed
+};
+
+layout(std430, binding = SSBO_PARTICLES) buffer ParticleBuffer {
+    Particle uParticles[];
+};
+
+layout(std430, binding = SSBO_PARTICLE_META) buffer ParticleMetaBuffer {
+    uint spawnCursor;
+    uint activeCount;
+    uint reactEventsFrame;
+    uint pad0;
+} uPMeta;
+
+uint HashU32(uint x) {
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+float Rand01(inout uint state) {
+    state = HashU32(state);
+    return float(state & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+void EmitParticle(vec3 pos, vec3 vel, float life, vec3 color, float size, float kind, float drag, float grav, float seed) {
+    uint idx = atomicAdd(uPMeta.spawnCursor, 1u) % MAX_PARTICLES;
+    uParticles[idx].posLife    = vec4(pos, life);
+    uParticles[idx].velMaxLife = vec4(vel, life);
+    uParticles[idx].colorSize  = vec4(color, size);
+    uParticles[idx].typeDrag   = vec4(kind, drag, grav, seed);
+}
+
+void main() {
+    int res = int(uFluidGrid.x + 0.5);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= res || p.y >= res) return;
+
+    float worldSize = uFluidGrid.y;
+    float halfSize  = worldSize * 0.5;
+    float cellSize  = uFluidGrid.z;
+    float seaLevel  = uFluidGrid.w;
+    float simTime   = uFluidTsunamiWave.w;
+    float dt        = 1.0 / 60.0;
+    vec2 worldXZ    = vec2(-halfSize + float(p.x) * cellSize, -halfSize + float(p.y) * cellSize);
+
+    float bed  = imageLoad(uBedrockH, p).r;
+    float sand = imageLoad(uSandH, p).r;
+    float w    = imageLoad(uWaterH, p).r;
+    vec2  lt   = imageLoad(uLavaHT, p).rg;
+    vec2  obs  = imageLoad(uObsidian, p).rg;
+    vec4  vfw  = imageLoad(uVegFireWet, p);
+
+    uint rng = uint(p.x) * 1973u + uint(p.y) * 9277u + uint(simTime * 60.0) * 26699u + 911u;
+
+    // 1. SIGNATURE ELEMENTAL REACTION: Molten Lava + Water -> Solid Raised Obsidian + Billowing Steam & Sparks!
+    if (lt.r > 0.012 && w > 0.012) {
+        float reactRate = clamp(uFluidLavaPhys.w, 0.1, 1.0);
+        float react = min(lt.r, w * 0.72) * reactRate;
+
+        lt.r = max(0.0, lt.r - react);
+        if (lt.r <= 0.002) lt.g = 0.0;
+        w = max(0.0, w - react * 1.45);
+
+        // Permanently build jagged volcanic obsidian terrain (clamped <= 125m to prevent unbounded spikes)
+        bed = min(bed + react * 1.55, 125.0);
+        obs.r = clamp(obs.r + react * 2.8, 0.0, 1.0);
+        obs.g = max(obs.g, 0.98); // Blazing incandescent magma fissures on fresh obsidian!
+
+        // Scorch vegetation on reaction cells
+        vfw.r = max(0.0, vfw.r - react * 3.0);
+        vfw.a = clamp(vfw.a + react * 2.5, 0.0, 1.0);
+
+        atomicAdd(uPMeta.reactEventsFrame, 1u);
+
+        // Stochastically emit billowing thermal steam clouds & glowing orange sparks!
+        float prob = clamp(react * 1.8, 0.08, 0.55);
+        if (Rand01(rng) < prob) {
+            vec3 spawnPos = vec3(
+                worldXZ.x + (Rand01(rng) - 0.5) * cellSize * 2.0,
+                bed + sand + max(w, lt.r) + 0.6,
+                worldXZ.y + (Rand01(rng) - 0.5) * cellSize * 2.0);
+            // Buoyant sunlit steam plume puff (crisp billowing plumes without fogging out the obsidian!)
+            vec3 sVel = vec3(
+                (Rand01(rng) - 0.5) * 3.2,
+                5.8 + Rand01(rng) * 6.5,
+                (Rand01(rng) - 0.5) * 3.2);
+            EmitParticle(
+                spawnPos, sVel, 2.0 + Rand01(rng) * 1.8,
+                vec3(0.94, 0.95, 0.98), 1.65 + Rand01(rng) * 1.9,
+                0.0, 0.52, -0.8, Rand01(rng));
+
+            // Glowing fiery ember burst shooting out of the steam cloud!
+            if (Rand01(rng) < 0.45) {
+                vec3 eVel = vec3(
+                    (Rand01(rng) - 0.5) * 9.5,
+                    9.0 + Rand01(rng) * 11.0,
+                    (Rand01(rng) - 0.5) * 9.5);
+                EmitParticle(
+                    spawnPos + vec3(0.0, 0.4, 0.0), eVel, 0.9 + Rand01(rng) * 1.1,
+                    vec3(6.5, 2.2, 0.25), 0.34 + Rand01(rng) * 0.28,
+                    1.0, 0.15, 9.8, Rand01(rng));
+            }
+        }
+    }
+
+    // 2. Active Eruption Volcanic Plume, Magma Fountain & Ballistic Lava Bombs inside Caldera(s)!
+    if (uFluidVolcano.w > 0.05) {
+        float dCalA = length(worldXZ - uFluidVolcano.xy);
+        float dCalB = (uFluidVolcanoB.w > 0.05 && uFluidVolcanoB.z > 0.5) ? length(worldXZ - uFluidVolcanoB.xy) : 1e6;
+        bool inCalA = (dCalA < uFluidVolcano.z * 0.9);
+        bool inCalB = (uFluidVolcanoB.w > 0.05 && uFluidVolcanoB.z > 0.5 && dCalB < uFluidVolcanoB.z * 0.9);
+        if ((inCalA || inCalB) && Rand01(rng) < 0.016 * clamp(uFluidVolcano.w * 0.35, 0.3, 2.0)) {
+            vec3 pos = vec3(worldXZ.x, bed + sand + lt.r + 1.2, worldXZ.y);
+            // Volcanic ember fountain (rich fiery orange-gold sparks)
+            vec3 eVel = vec3((Rand01(rng) - 0.5) * 14.0, 15.0 + Rand01(rng) * 14.0, (Rand01(rng) - 0.5) * 14.0);
+            EmitParticle(pos, eVel, 1.3 + Rand01(rng) * 1.1, vec3(7.2, 2.3, 0.25), 0.48 + Rand01(rng) * 0.36, 1.0, 0.08, 12.0, Rand01(rng));
+            // High-arcing incandescent ballistic Volcanic Bomb!
+            if (Rand01(rng) < 0.24) {
+                float bAng = Rand01(rng) * 6.2831853;
+                float bSpd = 10.0 + Rand01(rng) * 12.0;
+                vec3 bVel = vec3(cos(bAng) * bSpd, 22.0 + Rand01(rng) * 14.0, sin(bAng) * bSpd);
+                EmitParticle(pos + vec3(0.0, 1.5, 0.0), bVel, 2.4 + Rand01(rng) * 1.1, vec3(9.0, 2.8, 0.35), 0.85 + Rand01(rng) * 0.55, 1.0, 0.04, 14.5, Rand01(rng));
+            }
+            // Sculpted volcanic ash plume puff
+            vec3 aVel = vec3((Rand01(rng) - 0.5) * 5.0, 9.5 + Rand01(rng) * 7.0, (Rand01(rng) - 0.5) * 5.0);
+            EmitParticle(pos + vec3(0.0, 1.8, 0.0), aVel, 3.2 + Rand01(rng) * 2.2, vec3(0.26, 0.22, 0.21), 3.4 + Rand01(rng) * 3.0, 0.0, 0.38, -1.2, Rand01(rng));
+        }
+    }
+
+    // 3. Ambient Caldera Fumarole wisps + Village Hearth Fire embers (subtle alive atmosphere!)
+    float dHearth = length(worldXZ - uFluidEmitters.zw);
+    if (dHearth < 1.2 && Rand01(rng) < 0.035) {
+        vec3 pos = vec3(uFluidEmitters.z + (Rand01(rng) - 0.5) * 0.8, bed + sand + 1.2, uFluidEmitters.w + (Rand01(rng) - 0.5) * 0.8);
+        vec3 vel = vec3((Rand01(rng) - 0.5) * 1.1, 3.2 + Rand01(rng) * 2.8, (Rand01(rng) - 0.5) * 1.1);
+        EmitParticle(pos, vel, 1.2 + Rand01(rng) * 0.8, vec3(9.5, 3.8, 0.4), 0.26 + Rand01(rng) * 0.16, 1.0, 0.35, -0.4, Rand01(rng));
+    }
+
+    // 4. Breaking Tsunami Wave Crest Whitewater Spray!
+    float surfY = bed + sand + w;
+    if (w > 0.5 && (surfY - seaLevel) > 1.8 && uFluidTsunamiWave.y < 0.25) {
+        vec2 wVel = imageLoad(uWaterVel, p).rg;
+        float spd = length(wVel);
+        float sprayProb = 0.018 * smoothstep(2.0, 9.0, surfY - seaLevel) * smoothstep(2.8, 10.0, spd);
+        if (spd > 2.8 && Rand01(rng) < sprayProb) {
+            vec3 pos = vec3(worldXZ.x, surfY + 0.35, worldXZ.y);
+            vec3 vel = vec3(wVel.x * 0.65 + (Rand01(rng) - 0.5) * 3.5, 4.8 + Rand01(rng) * 5.8, wVel.y * 0.65 + (Rand01(rng) - 0.5) * 3.5);
+            EmitParticle(pos, vel, 0.85 + Rand01(rng) * 0.75, vec3(0.94, 0.97, 1.0), 1.8 + Rand01(rng) * 2.0, 2.0, 0.42, 7.8, Rand01(rng));
+        }
+    }
+
+    // 5. Gradual thermal cooling of fresh obsidian cracks (except inside permanent hot caldera pit(s))
+    float dCalCenterA = length(worldXZ - uFluidVolcano.xy);
+    float craterFloorHeat = (1.0 - smoothstep(uFluidVolcano.z * 0.4, uFluidVolcano.z * 1.1, dCalCenterA)) * 0.88;
+    if (uFluidVolcanoB.z > 0.5) {
+        float dCalCenterB = length(worldXZ - uFluidVolcanoB.xy);
+        craterFloorHeat = max(craterFloorHeat, (1.0 - smoothstep(uFluidVolcanoB.z * 0.4, uFluidVolcanoB.z * 1.1, dCalCenterB)) * 0.88);
+    }
+    if (obs.g > craterFloorHeat) {
+        obs.g = max(craterFloorHeat, obs.g - dt * 0.042);
+    }
+
+    // Lava heat scorches grass underneath and keeps wetness zero
+    if (lt.r > 0.015) {
+        vfw.r = max(0.0, vfw.r - dt * 1.8);
+        vfw.b = 0.0;
+        vfw.a = clamp(vfw.a + dt * 1.6, 0.0, 1.0);
+    }
+
+    imageStore(uBedrockH, p, vec4(bed, 0.0, 0.0, 0.0));
+    imageStore(uWaterH, p, vec4(w, 0.0, 0.0, 0.0));
+    imageStore(uLavaHT, p, vec4(lt, 0.0, 0.0));
+    imageStore(uObsidian, p, vec4(obs, 0.0, 0.0));
+    imageStore(uVegFireWet, p, vfw);
+}

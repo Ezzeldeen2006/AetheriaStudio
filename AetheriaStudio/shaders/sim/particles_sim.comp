@@ -1,0 +1,59 @@
+#version 460 core
+
+#include "common/types.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+struct Particle {
+    vec4 posLife;     // xyz = worldPos, w = life remaining (<=0 dead)
+    vec4 velMaxLife;  // xyz = velocity, w = maxLife
+    vec4 colorSize;   // rgb = color/emission, w = baseSize
+    vec4 typeDrag;    // x = kind(0=steam,1=ember,2=spray,3=breath,4=fire), y = drag, z = gravity, w = seed
+};
+
+layout(std430, binding = SSBO_PARTICLES) buffer ParticleBuffer {
+    Particle uParticles[];
+};
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= MAX_PARTICLES) return;
+
+    Particle p = uParticles[idx];
+    float life = p.posLife.w;
+    if (life <= 0.0) return;
+
+    float dt = 1.0 / 60.0;
+    float t  = uFluidTsunamiWave.w;
+    float drag = p.typeDrag.y;
+    float grav = p.typeDrag.z;
+    float kind = p.typeDrag.x;
+    float seed = p.typeDrag.w;
+
+    vec3 vel = p.velMaxLife.xyz;
+    vec3 pos = p.posLife.xyz;
+
+    // Thermal curl turbulence on rising steam, fire, & volcanic plumes
+    if (kind < 0.5 || kind > 3.5) {
+        float phase = t * 1.4 + seed * 6.2831;
+        vec3 curl = vec3(
+            sin(pos.y * 0.14 + phase) * 2.2,
+            0.35 * cos(pos.x * 0.12 - phase),
+            cos(pos.y * 0.13 - phase * 0.8) * 2.2);
+        vel += curl * dt;
+    }
+
+    vel.y -= grav * dt;
+    vel *= exp(-drag * dt);
+    pos += vel * dt;
+    life -= dt;
+
+    if (any(isnan(pos)) || any(isnan(vel))) {
+        life = 0.0;
+        pos = vec3(0.0, -1000.0, 0.0);
+        vel = vec3(0.0);
+    }
+
+    uParticles[idx].posLife = vec4(pos, max(life, 0.0));
+    uParticles[idx].velMaxLife.xyz = vel;
+}

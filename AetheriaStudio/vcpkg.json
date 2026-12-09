@@ -1,0 +1,30 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "aetheria-studio",
+  "version-string": "0.1.0",
+  "builtin-baseline": "d7174ea7ca8398c3aa270ce7d8e48470913fd71b",
+  "dependencies": [
+    "glfw3",
+    {
+      "name": "glad",
+      "default-features": true,
+      "features": [
+        "gl-api-46"
+      ]
+    },
+    "glm",
+    {
+      "name": "imgui",
+      "features": [
+        "docking-experimental",
+        "glfw-binding",
+        "opengl3-binding"
+      ]
+    },
+    "imguizmo",
+    "stb",
+    "nlohmann-json",
+    "miniaudio",
+    "doctest"
+  ]
+}

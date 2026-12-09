@@ -1,0 +1,52 @@
+{
+  "id": "L03",
+  "name": "Atoll Relay Grid",
+  "archetype": "atoll",
+  "subtitle": "ACT I: Bridge the coral straits with scooped sand so Colony Pathfinders can bring the outer Terra-Relays online.",
+  "tip": "Hold LMB on beach Sand [X] and pour [RMB] across shallow channels! Pathfinders will cross to synchronize the Relays!",
+  "seed": 219,
+  "duration_sec": 85.0,
+  "sun_azimuth": 32.0,
+  "sun_elevation_start": 34.0,
+  "sun_elevation_end": 22.0,
+  "target_veg_pct": 34.0,
+  "require_totem_link": true,
+  "powers": {
+    "petrify": 3,
+    "rain": 3,
+    "uplift": 3,
+    "still": 2,
+    "meteor": 1
+  },
+  "disasters": [
+    {
+      "time_sec": 12.0,
+      "kind": "tsunami",
+      "strength": 15.5,
+      "edge": "south",
+      "label": "Southern Mega-Tidal Wall"
+    },
+    {
+      "time_sec": 22.0,
+      "kind": "wildfire",
+      "strength": 32.4,
+      "x": 0.0,
+      "z": 0.0,
+      "label": "Atoll Palm Wildfire"
+    },
+    {
+      "time_sec": 28.0,
+      "kind": "eruption",
+      "strength": 7.5,
+      "duration_sec": 16.0,
+      "label": "Atoll Vent Eruption"
+    },
+    {
+      "time_sec": 48.0,
+      "kind": "tsunami",
+      "strength": 16.5,
+      "edge": "west",
+      "label": "Western Soliton Surge"
+    }
+  ]
+}

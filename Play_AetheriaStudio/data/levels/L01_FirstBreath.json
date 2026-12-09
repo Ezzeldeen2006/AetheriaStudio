@@ -1,0 +1,37 @@
+{
+  "id": "L01",
+  "name": "Tether Severed",
+  "archetype": "cove",
+  "subtitle": "ACT I: Unit KAI-0 breaks Directorate control to shield Veridia's first coastal outpost from A.E.G.I.S.",
+  "tip": "Hold LMB on Sand or Ocean Water to Scoop, hold RMB to Pour! Press [1-5] for Geo-Core Tech, [F2] for Scout POV, [H] for Manual.",
+  "seed": 42,
+  "duration_sec": 70.0,
+  "sun_azimuth": 46.0,
+  "sun_elevation_start": 29.0,
+  "sun_elevation_end": 18.0,
+  "target_veg_pct": 34.0,
+  "require_totem_link": true,
+  "powers": {
+    "petrify": 3,
+    "rain": 3,
+    "uplift": 3,
+    "still": 2,
+    "meteor": 1
+  },
+  "disasters": [
+    {
+      "time_sec": 12.0,
+      "kind": "eruption",
+      "strength": 9.5,
+      "duration_sec": 16.0,
+      "label": "Caldera Eruption"
+    },
+    {
+      "time_sec": 38.0,
+      "kind": "tsunami",
+      "strength": 16.0,
+      "edge": "south",
+      "label": "Southern Soliton Tsunami"
+    }
+  ]
+}

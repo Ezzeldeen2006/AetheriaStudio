@@ -1,0 +1,81 @@
+#version 460 core
+
+#include "common/types.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(r32f, binding = IMG_SLOT0)    readonly  uniform image2D uBedrockH;
+layout(r32f, binding = IMG_SLOT1)    readonly  uniform image2D uSandH;
+layout(r32f, binding = IMG_SLOT2)    readonly  uniform image2D uWaterIn;
+layout(rgba32f, binding = IMG_SLOT3) readonly  uniform image2D uFluxIn;
+layout(rgba32f, binding = IMG_SLOT4) writeonly uniform image2D uFluxOut;
+
+float TotalGround(ivec2 p) {
+    return imageLoad(uBedrockH, p).r + imageLoad(uSandH, p).r;
+}
+
+void main() {
+    int res = int(uFluidGrid.x + 0.5);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= res || p.y >= res) return;
+
+    float l        = uFluidGrid.z;
+    float dt       = uFluidPhys.x;
+    float g        = uFluidPhys.y;
+    float pipeArea = uFluidPhys.z;
+    float damping  = uFluidPhys.w;
+
+    float bC = TotalGround(p);
+    float wC = max(imageLoad(uWaterIn, p).r, 0.0);
+    float hC = bC + wC;
+
+    vec4 fOld = imageLoad(uFluxIn, p);
+    if (any(isnan(fOld)) || any(isinf(fOld))) fOld = vec4(0.0);
+
+    float baseAccel = dt * (g / max(l, 1e-4));
+
+    float fL = 0.0, fR = 0.0, fT = 0.0, fB = 0.0;
+    if (p.x > 0) {
+        ivec2 n = ivec2(p.x - 1, p.y);
+        float wN = max(imageLoad(uWaterIn, n).r, 0.0);
+        float effPipe = pipeArea * clamp(1.0 + 0.020 * 0.5 * (wC + wN), 1.0, 1.28);
+        fL = max(0.0, fOld.x * damping + baseAccel * effPipe * (hC - (TotalGround(n) + wN)));
+    }
+    if (p.x < res - 1) {
+        ivec2 n = ivec2(p.x + 1, p.y);
+        float wN = max(imageLoad(uWaterIn, n).r, 0.0);
+        float effPipe = pipeArea * clamp(1.0 + 0.020 * 0.5 * (wC + wN), 1.0, 1.28);
+        fR = max(0.0, fOld.y * damping + baseAccel * effPipe * (hC - (TotalGround(n) + wN)));
+    }
+    if (p.y > 0) {
+        ivec2 n = ivec2(p.x, p.y - 1);
+        float wN = max(imageLoad(uWaterIn, n).r, 0.0);
+        float effPipe = pipeArea * clamp(1.0 + 0.020 * 0.5 * (wC + wN), 1.0, 1.28);
+        fT = max(0.0, fOld.z * damping + baseAccel * effPipe * (hC - (TotalGround(n) + wN)));
+    }
+    if (p.y < res - 1) {
+        ivec2 n = ivec2(p.x, p.y + 1);
+        float wN = max(imageLoad(uWaterIn, n).r, 0.0);
+        float effPipe = pipeArea * clamp(1.0 + 0.020 * 0.5 * (wC + wN), 1.0, 1.28);
+        fB = max(0.0, fOld.w * damping + baseAccel * effPipe * (hC - (TotalGround(n) + wN)));
+    }
+
+    vec4 fNew = clamp(vec4(fL, fR, fT, fB), vec4(0.0), vec4(8000.0));
+
+    float fSum = fNew.x + fNew.y + fNew.z + fNew.w;
+    if (fSum > 1e-9) {
+        float K = min(1.0, (wC * l * l * 0.999999) / max(fSum * dt, 1e-9));
+        fNew *= K;
+    } else {
+        fNew = vec4(0.0);
+    }
+
+    // [4] JELLIFY WATER: temporarily freezes ocean & tsunami waves solid in place!
+    float jellify = clamp(uFluidTsunamiWave.y, 0.0, 1.0);
+    if (jellify > 0.01) {
+        fNew *= (1.0 - jellify * 0.985);
+    }
+
+    if (any(isnan(fNew)) || any(isinf(fNew))) fNew = vec4(0.0);
+    imageStore(uFluxOut, p, fNew);
+}

@@ -1,0 +1,46 @@
+#version 460 core
+
+#include "common/types.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(r32f, binding = IMG_SLOT0)    readonly  uniform image2D uWaterIn;
+layout(r32f, binding = IMG_SLOT1)    writeonly uniform image2D uWaterOut;
+layout(rgba32f, binding = IMG_SLOT2) readonly  uniform image2D uFluxCur;
+layout(rg16f, binding = IMG_SLOT3)   writeonly uniform image2D uWaterVel;
+
+void main() {
+    int res = int(uFluidGrid.x + 0.5);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= res || p.y >= res) return;
+
+    float l  = uFluidGrid.z;
+    float dt = uFluidPhys.x;
+
+    float wOld = max(imageLoad(uWaterIn, p).r, 0.0);
+    vec4 fOut  = imageLoad(uFluxCur, p);
+
+    float inFromL = (p.x > 0)       ? imageLoad(uFluxCur, ivec2(p.x - 1, p.y)).y : 0.0;
+    float inFromR = (p.x < res - 1) ? imageLoad(uFluxCur, ivec2(p.x + 1, p.y)).x : 0.0;
+    float inFromT = (p.y > 0)       ? imageLoad(uFluxCur, ivec2(p.x, p.y - 1)).w : 0.0;
+    float inFromB = (p.y < res - 1) ? imageLoad(uFluxCur, ivec2(p.x, p.y + 1)).z : 0.0;
+
+    float sumIn  = inFromL + inFromR + inFromT + inFromB;
+    float sumOut = fOut.x + fOut.y + fOut.z + fOut.w;
+
+    float dV   = dt * (sumIn - sumOut);
+    float wNew = max(0.0, wOld + dV / max(l * l, 1e-6));
+    if (isnan(wNew) || isinf(wNew)) wNew = 0.0;
+    wNew = clamp(wNew, 0.0, 200.0);
+
+    float wx = 0.5 * ((inFromL - fOut.x) + (fOut.y - inFromR));
+    float wz = 0.5 * ((inFromT - fOut.z) + (fOut.w - inFromB));
+    float wAvg = max(0.5 * (wOld + wNew), 0.06);
+    vec2 vel = vec2(wx, wz) / max(l * wAvg, 1e-4);
+    float wetFade = smoothstep(0.005, 0.04, wNew);
+    vel = clamp(vel * wetFade, vec2(-30.0), vec2(30.0));
+    if (any(isnan(vel)) || any(isinf(vel))) vel = vec2(0.0);
+
+    imageStore(uWaterOut, p, vec4(wNew, 0.0, 0.0, 0.0));
+    imageStore(uWaterVel, p, vec4(vel, 0.0, 0.0));
+}

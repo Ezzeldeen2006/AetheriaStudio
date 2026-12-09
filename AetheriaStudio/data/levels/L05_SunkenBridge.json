@@ -1,0 +1,45 @@
+{
+  "id": "L05",
+  "name": "Canyon Hydro-Plant",
+  "archetype": "canyon",
+  "subtitle": "ACT I: A fractured highland reservoir floods cliff waterfalls through twin valley colony hubs.",
+  "tip": "Raise sand levees with [X] or [3] Uplift to divert rushing canyon floods away from colony habitats and quench valley fires!",
+  "seed": 505,
+  "duration_sec": 90.0,
+  "sun_azimuth": 22.0,
+  "sun_elevation_start": 31.0,
+  "sun_elevation_end": 15.0,
+  "target_veg_pct": 38.0,
+  "require_totem_link": true,
+  "powers": {
+    "petrify": 2,
+    "rain": 3,
+    "uplift": 3,
+    "still": 1,
+    "meteor": 2
+  },
+  "disasters": [
+    {
+      "time_sec": 16.0,
+      "kind": "wildfire",
+      "strength": 27.0,
+      "x": 54.0,
+      "z": 39.0,
+      "label": "Delta Brushfire"
+    },
+    {
+      "time_sec": 30.0,
+      "kind": "eruption",
+      "strength": 8.0,
+      "duration_sec": 18.0,
+      "label": "Highland Vent Surge"
+    },
+    {
+      "time_sec": 56.0,
+      "kind": "tsunami",
+      "strength": 10.5,
+      "edge": "south",
+      "label": "Estuary Tidal Bore"
+    }
+  ]
+}

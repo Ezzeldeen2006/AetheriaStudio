@@ -1,0 +1,93 @@
+#version 460 core
+
+#include "common/types.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(rg32f, binding = IMG_SLOT0) uniform image2D uLavaHT;
+
+void main() {
+    int res = int(uFluidGrid.x + 0.5);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= res || p.y >= res) return;
+
+    float worldSize = uFluidGrid.y;
+    float halfSize  = worldSize * 0.5;
+    float cellSize  = uFluidGrid.z;
+    vec2 worldXZ    = vec2(-halfSize + float(p.x) * cellSize, -halfSize + float(p.y) * cellSize);
+
+    vec2 lt = imageLoad(uLavaHT, p).rg;
+    if (any(isnan(lt)) || any(isinf(lt))) lt = vec2(0.0);
+
+    float h = max(lt.r, 0.0);
+    float T = lt.g;
+    float eruptTemp = uFluidLavaPhys.y; // 1200 C
+    float dtTick    = 1.0 / 60.0;
+
+    // 1. Active Volcano Caldera + Breach Vent Eruption! (Depth-capped so magma spills into rivers, not 40m spikes!)
+    float headRoom = clamp(6.5 - h, 0.0, 1.0);
+    if (uFluidVolcano.w > 0.001 && headRoom > 0.001) {
+        float dCal = length(worldXZ - uFluidVolcano.xy);
+        float rCal = max(uFluidVolcano.z, 2.0);
+        float addCal = 0.0;
+        if (dCal < rCal) {
+            float fall = 1.0 - smoothstep(0.0, rCal, dCal);
+            addCal += uFluidVolcano.w * dtTick * fall * headRoom;
+        }
+        // Secondary overflow vent at the caldera breach notch so lava immediately cascades down the volcanic gorge!
+        float dBreach = length(worldXZ - uFluidEmitters.xy);
+        if (dBreach < 11.0) {
+            float fallB = 1.0 - smoothstep(0.0, 11.0, dBreach);
+            addCal += uFluidVolcano.w * 0.90 * dtTick * fallB * headRoom;
+        }
+        if (addCal > 0.0) {
+            float hNew = h + addCal;
+            T = (h * T + addCal * eruptTemp) / max(hNew, 1e-5);
+            h = hNew;
+        }
+    }
+
+    // 1b. Second Volcano Caldera + Breach Vent (TwinCalderas archetype!)
+    if (uFluidVolcanoB.w > 0.001 && headRoom > 0.001) {
+        float dCalB = length(worldXZ - uFluidVolcanoB.xy);
+        float rCalB = max(uFluidVolcanoB.z, 2.0);
+        float addCalB = 0.0;
+        if (dCalB < rCalB) {
+            float fall = 1.0 - smoothstep(0.0, rCalB, dCalB);
+            addCalB += uFluidVolcanoB.w * dtTick * fall * headRoom;
+        }
+        float dBreachB = length(worldXZ - uFluidBreachB.xy);
+        if (dBreachB < 11.0) {
+            float fallB = 1.0 - smoothstep(0.0, 11.0, dBreachB);
+            addCalB += uFluidVolcanoB.w * 0.90 * dtTick * fallB * headRoom;
+        }
+        if (addCalB > 0.0) {
+            float hNew = h + addCalB;
+            T = (h * T + addCalB * eruptTemp) / max(hNew, 1e-5);
+            h = hNew;
+        }
+    }
+
+    // 2. One-shot scripted / gameplay lava burst
+    if (uFluidLavaDrop.w > 1e-5) {
+        float dDrop = length(worldXZ - uFluidLavaDrop.xy);
+        float rDrop = max(uFluidLavaDrop.z, 1.5);
+        if (dDrop < rDrop) {
+            float fall = 1.0 - smoothstep(0.0, rDrop, dDrop);
+            float addH = uFluidLavaDrop.w * fall;
+            float hNew = h + addH;
+            T = (h * T + addH * eruptTemp) / max(hNew, 1e-5);
+            h = hNew;
+        }
+    }
+
+    // Clean rim clamp so lava cannot accumulate infinitely on outer seabed edge
+    int rim = 4;
+    if (p.x < rim || p.x >= res - rim || p.y < rim || p.y >= res - rim) {
+        h *= 0.8;
+    }
+
+    h = clamp(h, 0.0, 40.0);
+    T = (h > 1e-4) ? clamp(T, 350.0, 1400.0) : 0.0;
+    imageStore(uLavaHT, p, vec4(h, T, 0.0, 0.0));
+}

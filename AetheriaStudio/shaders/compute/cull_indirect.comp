@@ -1,0 +1,58 @@
+#version 460 core
+
+#include "common/types.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct InstanceData {
+    mat4 model;
+    vec4 boundsSphere; // xyz = center, w = radius (<= 0 means unused slot)
+    vec4 colorParams;
+    uvec4 meta;        // x = bucket (0..2), y = entityId, z = swayFlag
+};
+
+struct DrawCmd {
+    uint count;
+    uint instanceCount;
+    uint firstIndex;
+    int  baseVertex;
+    uint baseInstance;
+};
+
+layout(std430, binding = SSBO_INSTANCES) readonly buffer InstanceBuffer {
+    InstanceData uInstances[];
+};
+
+layout(std430, binding = SSBO_VISIBLE_INDICES) writeonly buffer VisibleBuffer {
+    uint uVisibleIndices[];
+};
+
+layout(std430, binding = SSBO_DRAW_CMDS) buffer DrawCmdBuffer {
+    DrawCmd uDrawCmds[];
+};
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= uInstances.length()) return;
+
+    vec4 sphere = uInstances[idx].boundsSphere;
+    if (sphere.w <= 0.0) return;
+
+    // 6-plane camera frustum sphere test (generous margin for wind sway & CSM shadow casters)
+    bool visible = true;
+    for (int i = 0; i < 6; ++i) {
+        vec4 pl = uFrustumPlanes[i];
+        if (dot(pl.xyz, sphere.xyz) + pl.w < -(sphere.w + 4.0)) {
+            visible = false;
+            break;
+        }
+    }
+
+    if (visible) {
+        uint bucket = min(uInstances[idx].meta.x, 2u);
+        uint localSlot = atomicAdd(uDrawCmds[bucket].instanceCount, 1u);
+        if (localSlot < 1024u) {
+            uVisibleIndices[uDrawCmds[bucket].baseInstance + localSlot] = idx;
+        }
+    }
+}

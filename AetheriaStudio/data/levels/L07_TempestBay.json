@@ -1,0 +1,44 @@
+{
+  "id": "L07",
+  "name": "Shattered Straits",
+  "archetype": "shattered",
+  "subtitle": "ACT II: Four sea-stack outposts linked by tidal channels face converging Directorate tsunamis and eruptions.",
+  "tip": "Build sand causeways between the four islands so Pathfinders can synchronize all 3 Terra-Relay Pylons!",
+  "seed": 777,
+  "duration_sec": 95.0,
+  "sun_azimuth": 60.0,
+  "sun_elevation_start": 18.0,
+  "sun_elevation_end": 6.0,
+  "target_veg_pct": 36.0,
+  "require_totem_link": true,
+  "powers": {
+    "petrify": 3,
+    "rain": 2,
+    "uplift": 3,
+    "still": 2,
+    "meteor": 2
+  },
+  "disasters": [
+    {
+      "time_sec": 16.0,
+      "kind": "eruption",
+      "strength": 9.0,
+      "duration_sec": 22.0,
+      "label": "Central Mount Eruption"
+    },
+    {
+      "time_sec": 42.0,
+      "kind": "tsunami",
+      "strength": 12.5,
+      "edge": "south",
+      "label": "Southern Strait Tsunami"
+    },
+    {
+      "time_sec": 70.0,
+      "kind": "tsunami",
+      "strength": 12.0,
+      "edge": "east",
+      "label": "Eastern Breaker"
+    }
+  ]
+}
