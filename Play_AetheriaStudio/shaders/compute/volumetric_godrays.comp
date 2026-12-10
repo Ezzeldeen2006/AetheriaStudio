@@ -64,7 +64,8 @@ void main() {
     float cosTheta = dot(rayDir, sunDir);
     float phase = mix(0.22, HenyeyGreenstein(cosTheta, 0.66), 0.78);
 
-    const int kSteps = 24;
+    int qTier = int(uFeatureFlags.w + 0.5);
+    int kSteps = (qTier >= 3) ? 24 : ((qTier == 2) ? 16 : 12);
     float stepLen = maxDist / float(kSteps);
     float jitter  = InterleavedGradientNoise(vec2(px) + fract(uViewportFarTime.w) * 17.0);
 

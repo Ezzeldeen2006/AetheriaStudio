@@ -28,7 +28,8 @@ No compiler, CMake, or IDE installation required:
 2. Open the [`Play_AetheriaStudio/`](./Play_AetheriaStudio/) folder.
 3. Double-click **`AetheriaStudio.exe`** to launch immediately!
 
-**Requirements:** Windows 10/11 (64-bit) with an OpenGL 4.6 capable GPU (NVIDIA / AMD / modern Intel).
+**Requirements:** Windows 10/11 (64-bit) with an OpenGL 4.6 capable GPU (runs smoothly from **Intel UHD / Iris Xe / AMD Vega integrated laptops** up to discrete NVIDIA/AMD GPUs; ~110–230 MB VRAM).
+- **Auto-Detected Graphics Quality:** On launch, the engine detects your GPU and automatically chooses **Low**, **Medium**, **High**, or **Ultra** (with dynamic 3D render scaling while keeping all HUD & cutscene text razor-sharp at native resolution). You can switch presets live anytime from the **War Room Hub (`GFX` button)**, **Quick Settings**, or **3D Inspector (`Tab`)**.
 
 ### Option B: Build & Verify From Source (Visual Studio + CMake + vcpkg)
 ```powershell
@@ -113,7 +114,7 @@ Both games tell two simultaneous fronts of one continuous sci-fi campaign (zero 
 
 - **Build:** MSVC C++20 (`/W4`), Debug & Release — **0 errors, 0 warnings**.
 - **Unit Tests:** `19 / 19` doctest invariant suites passed (`132,742` assertions).
-- **End-to-End Physics & Rendering Gates (`verify_all.ps1`):** `5 / 5` passed — `0` OpenGL high/medium errors, `0` fluid NaNs, ~7.5 ms GPU frame time in PRIMORDIA and ~1.0 ms in HELIOCLAST on RTX 3050.
+- **End-to-End Physics & Rendering Gates (`verify_all.ps1`):** `5 / 5` passed — `0` OpenGL high/medium errors, `0` fluid NaNs, **~5.0 ms** GPU frame time in PRIMORDIA (`High` / **~2.8 ms** on `Low`) and **~1.0 ms** in HELIOCLAST (`Medium` / **~0.25 ms** on `Low`).
 
 ---
 

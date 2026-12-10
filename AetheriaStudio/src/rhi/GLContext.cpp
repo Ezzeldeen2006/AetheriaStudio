@@ -59,11 +59,17 @@ bool GLContext::Initialize(const AppConfig& config) {
     }
     glfwInitialized_ = true;
 
+#ifndef NDEBUG
+    const bool enableDebugCtx = true;
+#else
+    const bool enableDebugCtx = config.headless || config.glDebug;
+#endif
+
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 6);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
     glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
-    glfwWindowHint(GLFW_OPENGL_DEBUG_CONTEXT, GLFW_TRUE);
+    glfwWindowHint(GLFW_OPENGL_DEBUG_CONTEXT, enableDebugCtx ? GLFW_TRUE : GLFW_FALSE);
     glfwWindowHint(GLFW_VISIBLE, config.headless ? GLFW_FALSE : GLFW_TRUE);
     glfwWindowHint(GLFW_SRGB_CAPABLE, GLFW_FALSE);
 
@@ -92,11 +98,13 @@ bool GLContext::Initialize(const AppConfig& config) {
     Logger::Instance().Info("OpenGL Renderer: " + renderer_);
     Logger::Instance().Info("OpenGL Version:  " + version_);
 
-    // Synchronous KHR_debug filtering notifications (GEMINI.md Rule #5)
-    glEnable(GL_DEBUG_OUTPUT);
-    glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
-    glDebugMessageCallback(DebugCallback, this);
-    glDebugMessageControl(GL_DONT_CARE, GL_DONT_CARE, GL_DEBUG_SEVERITY_NOTIFICATION, 0, nullptr, GL_FALSE);
+    // Synchronous KHR_debug only in Debug / Headless / --gl-debug (avoids 20-40% Intel/AMD driver stall in Release!)
+    if (enableDebugCtx) {
+        glEnable(GL_DEBUG_OUTPUT);
+        glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
+        glDebugMessageCallback(DebugCallback, this);
+        glDebugMessageControl(GL_DONT_CARE, GL_DONT_CARE, GL_DEBUG_SEVERITY_NOTIFICATION, 0, nullptr, GL_FALSE);
+    }
 
     // Reversed-Z global clip control & single-encode sRGB discipline (GEMINI.md Rules #3, #6)
     glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);

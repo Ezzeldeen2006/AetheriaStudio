@@ -105,6 +105,7 @@ public:
 
 private:
     void AllocateRenderTargets(int width, int height);
+    void AllocateCsmTarget(int resolution);
     void BuildRenderGraph(rhi::ShaderManager& shaders);
     void ComputeCsmMatrices(const Camera& camera, const RenderConfig& config, const glm::vec3& sunDir);
     void UploadCameraAndLighting(const Camera& camera, const RenderConfig& config, double simTime);
@@ -138,6 +139,10 @@ private:
     // 4-Cascade Shadow Map Array (Forward-Z [0, 1])
     rhi::Framebuffer csmFbo_;
     rhi::Texture csmArray_;
+    int csmResolution_ = rhi::kCsmResolution;
+    uint32_t csmFrameCounter_ = 0u;
+    bool csmForceAllCascades_ = true;
+    glm::vec3 lastCsmSunDir_{0.0f};
     std::array<glm::mat4, rhi::kCsmCascadeCount> lightSpaceMatrices_{};
     glm::vec4 cascadeSplits_{32.0f, 95.0f, 240.0f, 700.0f};
 
@@ -152,8 +157,9 @@ private:
 
     // Procedural meshes & scene state
     sim::IslandHeightfield heightfield_;
-    ProceduralMesh terrainGridMesh_;
-    ProceduralMesh waterGridMesh_;
+    ProceduralMesh terrainGridMesh_;     // 384x384 (High/Ultra)
+    ProceduralMesh terrainGridMeshMed_;  // 256x256 (Medium)
+    ProceduralMesh terrainGridMeshLow_;  // 192x192 (Low & CSM shadow geometry — 4x fewer shadow tris!)
     ProceduralMesh oceanSkirtMesh_;
     ProceduralMesh totemMesh_;
     ProceduralMesh totemCrystalMesh_;

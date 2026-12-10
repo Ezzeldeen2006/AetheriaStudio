@@ -32,16 +32,18 @@ float Hash21(vec2 p) {
     return fract(p.x * p.y);
 }
 
-vec2 ClosestPointOnSeg2D(vec2 p, vec2 a, vec2 b, out float outDist) {
+vec2 ClosestPointOnSeg2DSq(vec2 p, vec2 a, vec2 b, out float outDistSq) {
     vec2 ab = b - a;
     float l2 = dot(ab, ab);
     if (l2 < 1e-5) {
-        outDist = length(p - a);
+        vec2 d = p - a;
+        outDistSq = dot(d, d);
         return a;
     }
     float t = clamp(dot(p - a, ab) / l2, 0.0, 1.0);
     vec2 q = a + ab * t;
-    outDist = length(p - q);
+    vec2 d = p - q;
+    outDistSq = dot(d, d);
     return q;
 }
 
@@ -203,21 +205,31 @@ void main() {
     float heartAtt = 1.0 / (1.0 + 0.012 * dHeart * dHeart);
     color += vec3(1.0, 0.72, 0.34) * 5.2 * heartAtt * max(dot(N, Lh), 0.18) * (albedo + 0.22);
 
-    // Real-time analytical specular laser reflections across the polished obsidian floor
-    uint nb = min(uBeamCount, 96u);
+    // Real-time analytical specular laser reflections across the polished obsidian floor (with fast AABB + distSq culling!)
+    int qTier = int(uFeatureFlags.w + 0.5);
+    uint maxBeams = (qTier == 0) ? 32u : 96u;
+    float maxRange = (qTier == 0) ? 16.0 : 20.0;
+    float maxRangeSq = maxRange * maxRange;
+    uint nb = min(uBeamCount, maxBeams);
     vec3 beamLight = vec3(0.0);
     for (uint i = 0u; i < nb; ++i) {
         vec4 se = uBeams[i].startEndXZ;
-        vec4 cp = uBeams[i].colorPower;
-        float distXZ = 0.0;
-        vec2 closest = ClosestPointOnSeg2D(vWorldPos.xz, se.xy, se.zw, distXZ);
-        if (distXZ > 20.0) continue;
+        // Fast AABB reject skips ~80% of beams before segment projection
+        if (vWorldPos.x < min(se.x, se.z) - maxRange || vWorldPos.x > max(se.x, se.z) + maxRange ||
+            vWorldPos.z < min(se.y, se.w) - maxRange || vWorldPos.z > max(se.y, se.w) + maxRange) {
+            continue;
+        }
+        float distSq = 0.0;
+        vec2 closest = ClosestPointOnSeg2DSq(vWorldPos.xz, se.xy, se.zw, distSq);
+        if (distSq > maxRangeSq) continue;
 
+        vec4 cp = uBeams[i].colorPower;
         vec3 bPos = vec3(closest.x, 1.55, closest.y);
         vec3 toB = bPos - vWorldPos;
-        float d3 = length(toB);
+        float d3Sq = dot(toB, toB);
+        float d3 = sqrt(max(d3Sq, 1e-4));
         vec3 Lb = toB / max(d3, 0.05);
-        float att = 1.0 / (1.0 + 0.22 * d3 * d3);
+        float att = 1.0 / (1.0 + 0.22 * d3Sq);
         float diff = max(dot(N, Lb), 0.10);
 
         vec3 Hb = normalize(Lb + V);

@@ -34,10 +34,17 @@ float ValueNoise(vec3 p) {
     return mix(nxy0, nxy1, f.z);
 }
 
+float Fbm2(vec3 p) {
+    float v = 0.667 * ValueNoise(p);
+    p = p * 2.04 + vec3(1.7, 9.2, 4.1);
+    v += 0.333 * ValueNoise(p);
+    return v;
+}
+
 float Fbm(vec3 p) {
     float v = 0.0;
-    float a = 0.5;
-    for (int i = 0; i < 4; ++i) {
+    float a = 0.5714;
+    for (int i = 0; i < 3; ++i) {
         v += a * ValueNoise(p);
         p = p * 2.04 + vec3(1.7, 9.2, 4.1);
         a *= 0.5;
@@ -59,9 +66,12 @@ void main() {
     float horizon = smoothstep(-0.35, 0.55, dir.y);
     vec3 col = mix(vec3(0.014, 0.018, 0.042), vec3(0.008, 0.010, 0.026), horizon);
 
-    // Subtle cosmic nebula clouds
-    float neb1 = Fbm(dir * 2.8 + vec3(t * 0.005, 0.0, 0.0));
-    float neb2 = Fbm(dir * 4.5 + vec3(2.4, 1.1, -t * 0.004));
+    // Subtle cosmic nebula clouds (adaptive 3D FBM octaves by quality tier)
+    int qTier = int(uFeatureFlags.w + 0.5);
+    float neb1 = (qTier >= 1) ? Fbm(dir * 2.8 + vec3(t * 0.005, 0.0, 0.0))
+                              : Fbm2(dir * 2.8 + vec3(t * 0.005, 0.0, 0.0));
+    float neb2 = (qTier >= 2) ? Fbm(dir * 4.5 + vec3(2.4, 1.1, -t * 0.004))
+                              : Fbm2(dir * 4.5 + vec3(2.4, 1.1, -t * 0.004));
     vec3 nebCol = mix(vec3(0.06, 0.14, 0.28), vec3(0.24, 0.07, 0.32), neb2);
     col += nebCol * smoothstep(0.38, 0.85, neb1) * 0.55;
 

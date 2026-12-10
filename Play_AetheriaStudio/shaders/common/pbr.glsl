@@ -192,6 +192,16 @@ float SampleCsmVisibility(
     float compareDepth = currentDepth - bias;
 
     vec2 texelSize = 1.0 / vec2(textureSize(csmArray, 0).xy);
+    // Quality-adaptive hardware PCF: 3x3 (9-tap) on High/Ultra, crisp 2x2 (4-tap) on Low/Medium (2.25x faster!)
+    if (uFeatureFlags.w < 1.5) {
+        vec2 h = texelSize * 0.65;
+        float visibility = 0.0;
+        visibility += texture(csmArray, vec4(uv + vec2(-h.x, -h.y), float(outCascade), compareDepth));
+        visibility += texture(csmArray, vec4(uv + vec2( h.x, -h.y), float(outCascade), compareDepth));
+        visibility += texture(csmArray, vec4(uv + vec2(-h.x,  h.y), float(outCascade), compareDepth));
+        visibility += texture(csmArray, vec4(uv + vec2( h.x,  h.y), float(outCascade), compareDepth));
+        return visibility * 0.25;
+    }
     float visibility = 0.0;
     for (int y = -1; y <= 1; ++y) {
         for (int x = -1; x <= 1; ++x) {

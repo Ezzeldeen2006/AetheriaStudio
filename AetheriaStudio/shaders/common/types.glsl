@@ -18,7 +18,7 @@ layout(std140, binding = UBO_LIGHTING) uniform LightingBlock {
     vec4 uSkyZenith;         // rgb = sky zenith color, w = shadowBiasBase
     vec4 uSkyHorizon;        // rgb = sky horizon color, w = shadowSlopeBias
     vec4 uGroundAmbient;     // rgb = ground ambient bounce, w = seaLevel
-    vec4 uFeatureFlags;      // x = enableIBL, y = enableGTAO, z = enableVolumetrics, w = bloomStrength
+    vec4 uFeatureFlags;      // x = enableIBL, y = enableGTAO, z = enableVolumetrics, w = qualityTier (0..3)
 };
 
 layout(std140, binding = UBO_OBJECT) uniform ObjectBlock {

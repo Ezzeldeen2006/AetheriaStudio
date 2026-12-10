@@ -65,21 +65,7 @@ bool SceneRenderer::Initialize(rhi::ShaderManager& shaders, int width, int heigh
     }
 
     // 4-cascade CSM depth array (Forward-Z [0, 1] with hardware PCF compare)
-    csmArray_.Create(GL_TEXTURE_2D_ARRAY, "Tex_CSM_DepthArray");
-    csmArray_.Storage3D(1, GL_DEPTH_COMPONENT32F, rhi::kCsmResolution, rhi::kCsmResolution, rhi::kCsmCascadeCount);
-    csmArray_.Parameteri(GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    csmArray_.Parameteri(GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    csmArray_.Parameteri(GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
-    csmArray_.Parameteri(GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
-    const float borderColor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-    csmArray_.Parameterfv(GL_TEXTURE_BORDER_COLOR, borderColor);
-    csmArray_.Parameteri(GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
-    csmArray_.Parameteri(GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
-
-    csmFbo_.Create("FBO_CSM");
-    csmFbo_.AttachTextureLayer(GL_DEPTH_ATTACHMENT, csmArray_.Id(), 0, 0);
-    glNamedFramebufferDrawBuffer(csmFbo_.Id(), GL_NONE);
-    glNamedFramebufferReadBuffer(csmFbo_.Id(), GL_NONE);
+    AllocateCsmTarget(rhi::kCsmResolution);
     if (!csmFbo_.IsComplete()) {
         Logger::Instance().Error("CSM framebuffer is incomplete");
         return false;
@@ -87,9 +73,10 @@ bool SceneRenderer::Initialize(rhi::ShaderManager& shaders, int width, int heigh
 
     AllocateRenderTargets(width_, height_);
 
-    // Build reusable high-craft meshes (768m open-world continent grid + 8400m ocean skirt + architectural & spirit props)
-    terrainGridMesh_   = ProceduralMesh::CreatePlane("GpuDisplacedTerrainGrid", 768.0f, 384, glm::vec3(1.0f));
-    waterGridMesh_     = ProceduralMesh::CreatePlane("SimWaterGrid", 768.0f, 384, glm::vec3(1.0f));
+    // Build reusable high-craft meshes (LOD grids shared by terrain/water/lava + dedicated 192x192 shadow grid!)
+    terrainGridMesh_    = ProceduralMesh::CreatePlane("GpuDisplacedGrid_384", 768.0f, 384, glm::vec3(1.0f));
+    terrainGridMeshMed_ = ProceduralMesh::CreatePlane("GpuDisplacedGrid_256", 768.0f, 256, glm::vec3(1.0f));
+    terrainGridMeshLow_ = ProceduralMesh::CreatePlane("GpuDisplacedGrid_192", 768.0f, 192, glm::vec3(1.0f));
     oceanSkirtMesh_    = ProceduralMesh::CreateOceanSkirt("OceanSkirt", 768.0f, 8400.0f);
     horizonRingMesh_   = ProceduralMesh::CreateHorizonRing("HorizonMountainRing", 1150.0f, 2800.0f);
     passagePortalMesh_ = ProceduralMesh::CreatePassagePortal("AncientPassagePortal");
@@ -130,7 +117,8 @@ void SceneRenderer::Shutdown() {
     ssboAnimAgents_.Reset();
     awakenedBeams_.clear();
     terrainGridMesh_.Reset();
-    waterGridMesh_.Reset();
+    terrainGridMeshMed_.Reset();
+    terrainGridMeshLow_.Reset();
     oceanSkirtMesh_.Reset();
     totemMesh_.Reset();
     totemCrystalMesh_.Reset();
@@ -173,6 +161,30 @@ void SceneRenderer::Shutdown() {
     uboCamera_.Reset();
     blackboard_.Shutdown();
     graph_.Clear();
+}
+
+void SceneRenderer::AllocateCsmTarget(int resolution) {
+    resolution = std::clamp(resolution, 512, rhi::kCsmResolution);
+    if (csmArray_.Id() != 0u && csmResolution_ == resolution) return;
+    csmResolution_ = resolution;
+
+    csmArray_.Create(GL_TEXTURE_2D_ARRAY, "Tex_CSM_DepthArray");
+    csmArray_.Storage3D(1, GL_DEPTH_COMPONENT32F, csmResolution_, csmResolution_, rhi::kCsmCascadeCount);
+    csmArray_.Parameteri(GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    csmArray_.Parameteri(GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    csmArray_.Parameteri(GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+    csmArray_.Parameteri(GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+    const float borderColor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    csmArray_.Parameterfv(GL_TEXTURE_BORDER_COLOR, borderColor);
+    csmArray_.Parameteri(GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+    csmArray_.Parameteri(GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
+
+    csmFbo_.Create("FBO_CSM");
+    csmFbo_.AttachTextureLayer(GL_DEPTH_ATTACHMENT, csmArray_.Id(), 0, 0);
+    glNamedFramebufferDrawBuffer(csmFbo_.Id(), GL_NONE);
+    glNamedFramebufferReadBuffer(csmFbo_.Id(), GL_NONE);
+    blackboard_.SetTexture("CSMArray", csmArray_.Id());
+    csmForceAllCascades_ = true;
 }
 
 void SceneRenderer::AllocateRenderTargets(int width, int height) {
@@ -294,6 +306,7 @@ void SceneRenderer::RebuildIsland(uint64_t seed, bool fillOcean, sim::IslandArch
     heightfield_ = sim::GenerateVolcanicIsland(params);
     fluidSim_.LoadIsland(heightfield_, fillOcean);
     propInstancer_.BuildFromIsland(heightfield_);
+    csmForceAllCascades_ = true;
 
     entities_.clear();
     risingHuts_.clear();
@@ -519,9 +532,9 @@ void SceneRenderer::ComputeCsmMatrices(const Camera& camera, const RenderConfig&
 
         glm::mat4 shadowMat = lightOrtho * lightView;
         glm::vec4 shadowOrigin = shadowMat * glm::vec4(0.0f, 0.0f, 0.0f, 1.0f);
-        shadowOrigin *= (static_cast<float>(rhi::kCsmResolution) * 0.5f);
+        shadowOrigin *= (static_cast<float>(csmResolution_) * 0.5f);
         glm::vec4 roundedOrigin = glm::round(shadowOrigin);
-        glm::vec4 roundOffset = (roundedOrigin - shadowOrigin) * (2.0f / static_cast<float>(rhi::kCsmResolution));
+        glm::vec4 roundOffset = (roundedOrigin - shadowOrigin) * (2.0f / static_cast<float>(csmResolution_));
         lightOrtho[3][0] += roundOffset.x;
         lightOrtho[3][1] += roundOffset.y;
 
@@ -545,6 +558,10 @@ void SceneRenderer::UploadCameraAndLighting(const Camera& camera, const RenderCo
     uboCamera_.SubData(0, sizeof(camUbo), &camUbo);
 
     currentSunDir_ = SunDirectionFromAngles(config.sunAzimuthDeg, config.sunElevationDeg);
+    if (glm::dot(currentSunDir_, lastCsmSunDir_) < 0.9999f) {
+        csmForceAllCascades_ = true;
+        lastCsmSunDir_ = currentSunDir_;
+    }
     ComputeCsmMatrices(camera, config, currentSunDir_);
 
     float dayT = std::clamp((currentSunDir_.y + 0.08f) / 0.52f, 0.0f, 1.0f);
@@ -577,7 +594,7 @@ void SceneRenderer::UploadCameraAndLighting(const Camera& camera, const RenderCo
         config.enableIBL ? 1.0f : 0.0f,
         config.enableGTAO ? 1.0f : 0.0f,
         config.enableVolumetrics ? 1.0f : 0.0f,
-        config.bloomMix);
+        static_cast<float>(static_cast<int>(config.quality)));
     uboLighting_.SubData(0, sizeof(lightUbo), &lightUbo);
 
     lastSimTime_ = simTime;
@@ -636,7 +653,7 @@ void SceneRenderer::BuildRenderGraph(rhi::ShaderManager& /*shaders*/) {
             if (progProp == 0 || progTerrain == 0) return;
 
             glBindFramebuffer(GL_FRAMEBUFFER, csmFbo_.Id());
-            glViewport(0, 0, rhi::kCsmResolution, rhi::kCsmResolution);
+            glViewport(0, 0, csmResolution_, csmResolution_);
             glEnable(GL_DEPTH_TEST);
             glDepthMask(GL_TRUE);
             glDepthFunc(GL_LESS);
@@ -645,8 +662,14 @@ void SceneRenderer::BuildRenderGraph(rhi::ShaderManager& /*shaders*/) {
             glBindTextureUnit(rhi::kTexBedrockH, fluidSim_.BedrockTextureId());
             glBindTextureUnit(rhi::kTexSandH, fluidSim_.SandTextureId());
 
+            const bool stagger = activeConfig_->staggerFarCsm && !csmForceAllCascades_;
+            const int maxFoliageCascade = (activeConfig_->quality == GraphicsQuality::Low) ? 1 : 2;
             rhi::PostFxUBO cascadeSelector{};
             for (int c = 0; c < rhi::kCsmCascadeCount; ++c) {
+                // On Low/Medium, alternate far cascades (c=2, c=3) every other frame to halve shadow cost
+                if (stagger && c >= 2 && ((csmFrameCounter_ + static_cast<uint32_t>(c)) & 1u) != 0u) {
+                    continue;
+                }
                 csmFbo_.AttachTextureLayer(GL_DEPTH_ATTACHMENT, csmArray_.Id(), 0, c);
                 const float clearDepthOne = 1.0f;
                 glClearNamedFramebufferfv(csmFbo_.Id(), GL_DEPTH, 0, &clearDepthOne);
@@ -657,8 +680,9 @@ void SceneRenderer::BuildRenderGraph(rhi::ShaderManager& /*shaders*/) {
                 for (const auto& e : entities_) {
                     if (!e.castsShadow || !e.mesh || !e.mesh->Valid()) continue;
                     if (e.materialMode == 1u) {
+                        // Use 192x192 shadow grid (4x fewer triangles than 384x384, visually identical in shadow map!)
                         glUseProgram(progTerrain);
-                        e.mesh->Draw();
+                        terrainGridMeshLow_.Draw();
                     } else {
                         glUseProgram(progProp);
                         rhi::ObjectUBO obj{};
@@ -668,7 +692,7 @@ void SceneRenderer::BuildRenderGraph(rhi::ShaderManager& /*shaders*/) {
                     }
                 }
 
-                if (activeConfig_->enableFoliage && c <= 2) {
+                if (activeConfig_->enableFoliage && c <= maxFoliageCascade) {
                     propInstancer_.DrawCSM(*activeShaders_, fluidSim_.BedrockTextureId(), fluidSim_.SandTextureId(), c, uboPostFx_);
                 }
                 if (c <= 1 && ssboAnimAgents_) {
@@ -689,6 +713,8 @@ void SceneRenderer::BuildRenderGraph(rhi::ShaderManager& /*shaders*/) {
                     }
                 }
             }
+            csmForceAllCascades_ = false;
+            ++csmFrameCounter_;
         });
 
     // Pass 3: Reversed-Z Deferred G-Buffer + GL_R32UI Entity ID (GPU Terrain + Architectural Props + MDI Foliage)
@@ -729,6 +755,11 @@ void SceneRenderer::BuildRenderGraph(rhi::ShaderManager& /*shaders*/) {
             glBindTextureUnit(rhi::kTexWaterH, fluidSim_.WaterTextureId());
             glBindTextureUnit(rhi::kTexVegFireWet, fluidSim_.VegFireWetTextureId());
 
+            const ProceduralMesh& activeGrid =
+                (activeConfig_->quality == GraphicsQuality::Low)    ? terrainGridMeshLow_ :
+                (activeConfig_->quality == GraphicsQuality::Medium) ? terrainGridMeshMed_ :
+                                                                      terrainGridMesh_;
+
             for (const auto& e : entities_) {
                 if (!e.mesh || !e.mesh->Valid()) continue;
                 rhi::ObjectUBO obj{};
@@ -738,8 +769,13 @@ void SceneRenderer::BuildRenderGraph(rhi::ShaderManager& /*shaders*/) {
                 obj.entityFlags = glm::uvec4(e.id, e.materialMode, 0u, 0u);
                 uboObject_.SubData(0, sizeof(obj), &obj);
 
-                glUseProgram((e.materialMode == 1u) ? progTerrain : progProp);
-                e.mesh->Draw();
+                if (e.materialMode == 1u) {
+                    glUseProgram(progTerrain);
+                    activeGrid.Draw();
+                } else {
+                    glUseProgram(progProp);
+                    e.mesh->Draw();
+                }
             }
 
             // Single-call MDI foliage & basalt boulders with clean neutral ObjectUBO
@@ -877,7 +913,11 @@ void SceneRenderer::BuildRenderGraph(rhi::ShaderManager& /*shaders*/) {
             glBindTextureUnit(rhi::kTexPrefilterCube, iblBaker_.PrefilterCubeId());
 
             glUseProgram(prog);
-            terrainGridMesh_.Draw();
+            const ProceduralMesh& lavaGrid =
+                (activeConfig_->quality == GraphicsQuality::Low) ? terrainGridMeshLow_ :
+                (activeConfig_->quality == GraphicsQuality::Medium) ? terrainGridMeshMed_ :
+                                                                      terrainGridMesh_;
+            lavaGrid.Draw();
             glDisable(GL_BLEND);
         });
 
@@ -926,12 +966,16 @@ void SceneRenderer::BuildRenderGraph(rhi::ShaderManager& /*shaders*/) {
 
             glUseProgram(prog);
 
-            // 1. Simulated 512x512 GPU water grid (lagoon, rivers, real Soliton tsunami)
+            // 1. Simulated GPU water grid (lagoon, rivers, real Soliton tsunami; LOD-matched to quality tier!)
             rhi::ObjectUBO obj{};
             obj.model = glm::mat4(1.0f);
             obj.entityFlags = glm::uvec4(2u, 2u, 0u, 0u);
             uboObject_.SubData(0, sizeof(obj), &obj);
-            waterGridMesh_.Draw();
+            const ProceduralMesh& waterGrid =
+                (activeConfig_->quality == GraphicsQuality::Low)    ? terrainGridMeshLow_ :
+                (activeConfig_->quality == GraphicsQuality::Medium) ? terrainGridMeshMed_ :
+                                                                      terrainGridMesh_;
+            waterGrid.Draw();
 
             // 2. Seamless horizon ocean skirt extending to 2800m (open-ocean mode only)
             if (!activeConfig_->closedBasinMode) {
@@ -981,7 +1025,9 @@ void SceneRenderer::BuildRenderGraph(rhi::ShaderManager& /*shaders*/) {
 
             glUseProgram(prog);
             glBindVertexArray(fullscreenVao_.Id());
-            glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, static_cast<GLsizei>(rhi::kMaxParticles));
+            const GLsizei particleCount = static_cast<GLsizei>(std::clamp(
+                activeConfig_->particleBudget, 1024, static_cast<int>(rhi::kMaxParticles)));
+            glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, particleCount);
             glDisable(GL_BLEND);
         });
 
@@ -1215,6 +1261,10 @@ void SceneRenderer::RenderFrame(
     activeCamera_ = &camera;
     activeConfig_ = &config;
     activeShaders_ = &shaders;
+
+    if (config.enableCSM && config.csmResolution != csmResolution_) {
+        AllocateCsmTarget(config.csmResolution);
+    }
 
     UploadCameraAndLighting(camera, config, simTime);
     graph_.Execute(blackboard_, profiler);

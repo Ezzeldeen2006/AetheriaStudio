@@ -93,6 +93,10 @@ float SampleGround(vec2 uv) {
     return texture(uBedrockH, uv).r + texture(uSandH, uv).r;
 }
 
+float SampleFastWaterSurface(vec2 uv) {
+    return texture(uBedrockH, uv).r + texture(uSandH, uv).r + texture(uWaterH, uv).r;
+}
+
 // Sub-texel bilinear wet-only water surface height (eliminates 1m x 1m blocky shoreline normal tiles!)
 float SampleSmoothWetHeight(vec2 uv, int res, float fallbackH) {
     vec2 fpos = clamp(uv, vec2(0.0), vec2(1.0)) * float(res - 1);
@@ -135,6 +139,7 @@ void main() {
     vec3 geomN = vec3(0.0, 1.0, 0.0);
     float edgeDist = 0.0;
 
+    int qTier     = int(uFeatureFlags.w + 0.5);
     float jellify = clamp(uFluidTsunamiWave.y, 0.0, 1.0);
     float tAnim   = uFluidBreachB.z; // Monotonic integrated water time (ZERO hyper-speed flicker on thaw!)
     float dist    = length(vWorldPos - uCameraPosNear.xyz);
@@ -148,14 +153,23 @@ void main() {
         edgeDist = max(abs(vSimUv.x - 0.5), abs(vSimUv.y - 0.5)) * 2.0;
         vel = texture(uWaterVel, vSimUv).rg * (1.0 - smoothstep(0.84, 0.98, edgeDist));
 
-        // Continuous sub-texel bilinear wet-only central differences (ZERO blocky grid squares up close!)
+        // Use wet-only 4-corner filter near shallow shorelines (<1.35m) to eliminate blocky shoreline normal tiles;
+        // use hardware bilinear sampling in deep/far water (4x fewer texture fetches, identical smooth surface!)
         float cell = max(uFluidGrid.z, 0.5);
         float duv  = 1.0 / float(res);
-        float hC   = SampleSmoothWetHeight(vSimUv, res, vWorldPos.y);
-        float hL   = SampleSmoothWetHeight(vSimUv - vec2(duv, 0.0), res, hC);
-        float hR   = SampleSmoothWetHeight(vSimUv + vec2(duv, 0.0), res, hC);
-        float hD   = SampleSmoothWetHeight(vSimUv - vec2(0.0, duv), res, hC);
-        float hU   = SampleSmoothWetHeight(vSimUv + vec2(0.0, duv), res, hC);
+        float hL, hR, hD, hU;
+        if (waterH < 1.35 && dist < 340.0) {
+            float hC = SampleSmoothWetHeight(vSimUv, res, vWorldPos.y);
+            hL = SampleSmoothWetHeight(vSimUv - vec2(duv, 0.0), res, hC);
+            hR = SampleSmoothWetHeight(vSimUv + vec2(duv, 0.0), res, hC);
+            hD = SampleSmoothWetHeight(vSimUv - vec2(0.0, duv), res, hC);
+            hU = SampleSmoothWetHeight(vSimUv + vec2(0.0, duv), res, hC);
+        } else {
+            hL = SampleFastWaterSurface(vSimUv - vec2(duv, 0.0));
+            hR = SampleFastWaterSurface(vSimUv + vec2(duv, 0.0));
+            hD = SampleFastWaterSurface(vSimUv - vec2(0.0, duv));
+            hU = SampleFastWaterSurface(vSimUv + vec2(0.0, duv));
+        }
         float dHdx = (hR - hL) / (2.0 * cell);
         float dHdz = (hU - hD) / (2.0 * cell);
         geomN = SafeNormalize(vec3(-dHdx, 1.0, -dHdz), vec3(0.0, 1.0, 0.0));
@@ -182,7 +196,7 @@ void main() {
     vec3 H = SafeNormalize(V + L, N);
 
     float shadow = 1.0;
-    if (uSunColor.w > 0.5) {
+    if (uSunColor.w > 0.5 && (vIsSkirt < 0.5 || dist < 680.0)) {
         float viewDepth = -(uView * vec4(vWorldPos, 1.0)).z;
         int cIdx = 0;
         shadow = SampleCsmVisibility(
@@ -223,11 +237,14 @@ void main() {
         }
 
         // Animated underwater refractive caustics on calm sunlit shallow beaches & coral bays
-        if (waterH < 5.5 && refrSceneDepth > 1e-5) {
+        if (waterH < 5.2 && refrSceneDepth > 1e-5 && dist < 240.0) {
             float c1 = VoronoiCaustic(vWorldPos.xz * 0.24 + vec2(tAnim * 0.12, -tAnim * 0.08), tAnim);
-            float c2 = VoronoiCaustic(vWorldPos.xz * 0.39 - vec2(tAnim * 0.09, tAnim * 0.14), tAnim * 1.2);
+            float c2 = (qTier >= 2 && dist < 130.0)
+                ? VoronoiCaustic(vWorldPos.xz * 0.39 - vec2(tAnim * 0.09, tAnim * 0.14), tAnim * 1.2)
+                : c1 * 0.72;
             float calmMask = 1.0 - smoothstep(2.5, 8.0, speed);
-            float causticMask = smoothstep(0.05, 0.45, waterH) * (1.0 - smoothstep(2.0, 5.2, waterH)) * calmMask;
+            float causticMask = smoothstep(0.05, 0.45, waterH) * (1.0 - smoothstep(2.0, 5.2, waterH)) * calmMask
+                              * (1.0 - smoothstep(160.0, 240.0, dist));
             underwaterCol += (c1 * 0.65 + c2 * 0.45) * sunRad * shadow * causticMask * vec3(0.32, 0.50, 0.48) * 0.55;
         }
 
@@ -260,17 +277,20 @@ void main() {
         : EvaluateProceduralSky(R_sky, L, uSkyZenith.rgb, uSkyHorizon.rgb, uGroundAmbient.rgb);
     skyRefl = mix(deepScatter * 1.4, skyRefl, mix(0.45, 1.0, reflHorizonAtten));
 
-    // Linearized 12-step Screen-Space Reflection (SSR) with 3-step binary refinement
-    if (R.y > -0.10 && dist < 900.0) {
+    // Quality-scaled Screen-Space Reflection (SSR) with binary refinement (Low uses sky-IBL + Fresnel + GGX!)
+    float maxSsrDist = (qTier >= 3) ? 850.0 : ((qTier == 2) ? 620.0 : 380.0);
+    int ssrSteps     = (qTier >= 3) ? 12 : ((qTier == 2) ? 8 : 5);
+    int ssrBinSteps  = (qTier >= 3) ? 3  : ((qTier == 2) ? 2 : 1);
+    if (qTier >= 1 && R.y > -0.10 && dist < maxSsrDist) {
         vec3 ssrCol = vec3(0.0);
         float ssrWeight = 0.0;
-        float stepSize = 4.0;
+        float stepSize = (qTier >= 2) ? 4.5 : 6.0;
         float rayDist = 2.0;
         float prevDist = 0.0;
-        for (int s = 0; s < 12; ++s) {
+        for (int s = 0; s < ssrSteps; ++s) {
             prevDist = rayDist;
             rayDist += stepSize;
-            stepSize *= 1.25;
+            stepSize *= 1.28;
             vec3 sp = vWorldPos + R * rayDist;
             vec4 clip = uViewProj * vec4(sp, 1.0);
             if (clip.w <= 0.1) break;
@@ -283,10 +303,9 @@ void main() {
                 float rayEye   = LinearizeReversedZ(ndc.z);
                 float thickness = clamp(stepSize * 0.85, 2.0, 18.0);
                 if (rayEye > sceneEye && (rayEye - sceneEye) < thickness) {
-                    // 3-iteration binary search refinement eliminates horizontal SSR banding
                     float lo = prevDist, hi = rayDist;
                     vec2 bestUv = hitUv;
-                    for (int b = 0; b < 3; ++b) {
+                    for (int b = 0; b < ssrBinSteps; ++b) {
                         float mid = 0.5 * (lo + hi);
                         vec4 mClip = uViewProj * vec4(vWorldPos + R * mid, 1.0);
                         vec3 mNdc = mClip.xyz / max(mClip.w, 1e-4);
@@ -298,7 +317,7 @@ void main() {
                     }
                     float edgeFade = smoothstep(0.02, 0.14, min(min(bestUv.x, 1.0 - bestUv.x), min(bestUv.y, 1.0 - bestUv.y)));
                     ssrCol = texture(uSceneCopy, bestUv).rgb;
-                    ssrWeight = edgeFade * 0.70 * (1.0 - smoothstep(450.0, 900.0, dist));
+                    ssrWeight = edgeFade * 0.70 * (1.0 - smoothstep(maxSsrDist * 0.55, maxSsrDist, dist));
                     break;
                 }
             }
@@ -325,62 +344,66 @@ void main() {
 
     vec3 color = mix(refractedBody, skyRefl, clamp(F * 0.90, 0.04, 0.92)) + sunSpec + lightningGlint;
 
-    // 4. 3-Tier Organic Turbulent Sea-Foam: Shoreline Swash + Breaking Tsunami Plunging Lip + Velocity Wake Ribbons!
-    vec2 vDir = (speed > 0.25) ? (vel / speed) : vec2(1.0, 0.0);
-    vec2 vPerp = vec2(-vDir.y, vDir.x);
-    vec2 alignedPos = vec2(dot(vWorldPos.xz, vDir), dot(vWorldPos.xz, vPerp));
+    // 4. 3-Tier Organic Turbulent Sea-Foam (skipped completely on distant open-ocean skirt!)
+    if (vIsSkirt < 0.5) {
+        vec2 vDir = (speed > 0.25) ? (vel / speed) : vec2(1.0, 0.0);
+        vec2 vPerp = vec2(-vDir.y, vDir.x);
+        vec2 alignedPos = vec2(dot(vWorldPos.xz, vDir), dot(vWorldPos.xz, vPerp));
 
-    // Dual-phase flow-mapped foam UVs using sloped wave-face coords (ZERO vertical foam streaking on tall crests!)
-    float fPhase0 = fract(tAnim * 0.18);
-    float fPhase1 = fract(tAnim * 0.18 + 0.5);
-    float fBlend  = abs(2.0 * fPhase0 - 1.0);
-    vec2 fUv0 = (slopedPos - vel * fPhase0 * 1.8) * 0.34;
-    vec2 fUv1 = (slopedPos - vel * fPhase1 * 1.8) * 0.34;
+        // Dual-phase flow-mapped foam UVs using sloped wave-face coords (ZERO vertical foam streaking on tall crests!)
+        float fPhase0 = fract(tAnim * 0.18);
+        float fPhase1 = fract(tAnim * 0.18 + 0.5);
+        float fBlend  = abs(2.0 * fPhase0 - 1.0);
+        vec2 fUv0 = (slopedPos - vel * fPhase0 * 1.8) * 0.34;
+        vec2 fUv1 = (slopedPos - vel * fPhase1 * 1.8) * 0.34;
 
-    float f1 = mix(ValueNoise(fUv0 + vec2(tAnim * 0.22, -tAnim * 0.16)), ValueNoise(fUv1 + vec2(tAnim * 0.22, -tAnim * 0.16)), fBlend);
-    float f2 = mix(ValueNoise(fUv0 * 2.5 - vec2(tAnim * 0.38, tAnim * 0.28)), ValueNoise(fUv1 * 2.5 - vec2(tAnim * 0.38, tAnim * 0.28)), fBlend);
-    float f3 = ValueNoise(vWorldPos.xz * 1.8 + vec2(-tAnim * 0.55, tAnim * 0.45));
-    float froth = clamp(f1 * 0.46 + f2 * 0.34 + f3 * 0.20, 0.0, 1.0);
+        float f1 = mix(ValueNoise(fUv0 + vec2(tAnim * 0.22, -tAnim * 0.16)), ValueNoise(fUv1 + vec2(tAnim * 0.22, -tAnim * 0.16)), fBlend);
+        float f2 = mix(ValueNoise(fUv0 * 2.5 - vec2(tAnim * 0.38, tAnim * 0.28)), ValueNoise(fUv1 * 2.5 - vec2(tAnim * 0.38, tAnim * 0.28)), fBlend);
+        float f3 = (dist < 260.0) ? ValueNoise(vWorldPos.xz * 1.8 + vec2(-tAnim * 0.55, tAnim * 0.45)) : f2;
+        float froth = clamp(f1 * 0.46 + f2 * 0.34 + f3 * 0.20, 0.0, 1.0);
 
-    // Velocity-aligned streaky wake ribbons trailing down wave backs
-    vec2 streakUv0 = vec2(alignedPos.x * 0.14 - speed * fPhase0 * 0.35, alignedPos.y * 0.58);
-    vec2 streakUv1 = vec2(alignedPos.x * 0.14 - speed * fPhase1 * 0.35, alignedPos.y * 0.58);
-    float streaky = mix(ValueNoise(streakUv0), ValueNoise(streakUv1), fBlend);
-    float lacy = clamp(froth * 0.68 + streaky * 0.42, 0.0, 1.0);
+        // Velocity-aligned streaky wake ribbons trailing down wave backs
+        vec2 streakUv0 = vec2(alignedPos.x * 0.14 - speed * fPhase0 * 0.35, alignedPos.y * 0.58);
+        vec2 streakUv1 = vec2(alignedPos.x * 0.14 - speed * fPhase1 * 0.35, alignedPos.y * 0.58);
+        float streaky = mix(ValueNoise(streakUv0), ValueNoise(streakUv1), fBlend);
+        float lacy = clamp(froth * 0.68 + streaky * 0.42, 0.0, 1.0);
 
-    // Tier A: Gentle pulsing shoreline swash foam
-    float swashRing = 0.72 + 0.28 * sin(waterH * 8.5 - tAnim * 2.6 + f1 * 4.0);
-    float shoreFoam = (vIsSkirt < 0.5)
-        ? (1.0 - smoothstep(0.04, 0.65, waterH)) * smoothstep(0.015, 0.10, waterH) * smoothstep(0.30, 0.74, lacy) * swashRing
-        : 0.0;
+        // Tier A: Gentle pulsing shoreline swash foam
+        float swashRing = 0.72 + 0.28 * sin(waterH * 8.5 - tAnim * 2.6 + f1 * 4.0);
+        float shoreFoam = (1.0 - smoothstep(0.04, 0.65, waterH)) * smoothstep(0.015, 0.10, waterH) * smoothstep(0.30, 0.74, lacy) * swashRing;
 
-    // Tier B: Organic turbulent breaking whitewater lip (lacy noise modulation -> ZERO ruler-straight white bar!)
-    float waveSteep = 1.0 - geomN.y;
-    float innerMask = 1.0 - smoothstep(0.72, 0.90, edgeDist);
-    float crestNoise = clamp(f1 * 0.50 + f2 * 0.34 + streaky * 0.28, 0.0, 1.0);
-    float breakingCrest = max(
-        smoothstep(3.8, 10.5, vWaveElev) * smoothstep(0.065, 0.26, waveSteep),
-        vCrestFactor * (0.30 + 0.70 * vFrontMask) * smoothstep(0.055, 0.22, waveSteep)
-    ) * innerMask;
-    float waveCrestFoam = breakingCrest * smoothstep(0.42, 0.80, crestNoise) * 0.82;
+        // Tier B: Organic turbulent breaking whitewater lip (lacy noise modulation -> ZERO ruler-straight white bar!)
+        float waveSteep = 1.0 - geomN.y;
+        float innerMask = 1.0 - smoothstep(0.72, 0.90, edgeDist);
+        float crestNoise = clamp(f1 * 0.50 + f2 * 0.34 + streaky * 0.28, 0.0, 1.0);
+        float breakingCrest = max(
+            smoothstep(3.8, 10.5, vWaveElev) * smoothstep(0.065, 0.26, waveSteep),
+            vCrestFactor * (0.30 + 0.70 * vFrontMask) * smoothstep(0.055, 0.22, waveSteep)
+        ) * innerMask;
+        float waveCrestFoam = breakingCrest * smoothstep(0.42, 0.80, crestNoise) * 0.82;
 
-    // Tier C: Velocity-aligned turbulent whitewater wake ribbons across surging floodwaters
-    float rapidFoam = smoothstep(7.0, 18.0, speed) * smoothstep(0.50, 0.84, lacy) * 0.38 * innerMask;
+        // Tier C: Velocity-aligned turbulent whitewater wake ribbons across surging floodwaters
+        float rapidFoam = smoothstep(7.0, 18.0, speed) * smoothstep(0.50, 0.84, lacy) * 0.38 * innerMask;
 
-    // Tier D: Highland canyon waterfall cascade foam — strictly gated to THIN water tumbling over elevated cliffs
-    // (groundY > seaLevel + 8.0m AND waterH < 2.6m) so deep coastal tsunami surges NEVER get vertical cyan stripes!
-    float groundElev = (vIsSkirt < 0.5) ? SampleGround(vSimUv) : (uFluidGrid.w - 20.0);
-    float wfZone = smoothstep(uFluidGrid.w + 8.0, uFluidGrid.w + 15.0, groundElev)
-                 * smoothstep(0.06, 0.35, waterH)
-                 * (1.0 - smoothstep(1.2, 2.6, waterH));
-    vec2 wfUv = vWorldPos.xz * 0.45 - vel * 0.20 + vec2(0.0, vWorldPos.y * 0.65 + tAnim * 2.6);
-    float wfStreak = ValueNoise(wfUv) * 0.6 + ValueNoise(wfUv * 2.5 - vec2(0.0, tAnim * 4.2)) * 0.4;
-    float waterfallFoam = wfZone * smoothstep(0.24, 0.58, waveSteep) * smoothstep(0.32, 0.76, wfStreak) * 0.90;
-    color += vec3(0.008, 0.045, 0.060) * wfZone * smoothstep(0.22, 0.55, waveSteep) * max(sunAbove, 0.35);
+        // Tier D: Highland canyon waterfall cascade foam — strictly gated so 99% of ocean pixels skip waterfall noise!
+        float waterfallFoam = 0.0;
+        if (waterH < 2.65 && waveSteep > 0.20) {
+            float groundElev = SampleGround(vSimUv);
+            float wfZone = smoothstep(uFluidGrid.w + 8.0, uFluidGrid.w + 15.0, groundElev)
+                         * smoothstep(0.06, 0.35, waterH)
+                         * (1.0 - smoothstep(1.2, 2.6, waterH));
+            if (wfZone > 0.01) {
+                vec2 wfUv = vWorldPos.xz * 0.45 - vel * 0.20 + vec2(0.0, vWorldPos.y * 0.65 + tAnim * 2.6);
+                float wfStreak = ValueNoise(wfUv) * 0.6 + ValueNoise(wfUv * 2.5 - vec2(0.0, tAnim * 4.2)) * 0.4;
+                waterfallFoam = wfZone * smoothstep(0.24, 0.58, waveSteep) * smoothstep(0.32, 0.76, wfStreak) * 0.90;
+                color += vec3(0.008, 0.045, 0.060) * wfZone * smoothstep(0.22, 0.55, waveSteep) * max(sunAbove, 0.35);
+            }
+        }
 
-    float foam = clamp(max(max(shoreFoam * 0.82, waterfallFoam), max(waveCrestFoam, rapidFoam)), 0.0, 0.94);
-    vec3 foamLit = vec3(0.93, 0.97, 1.0) * (0.36 + 0.68 * shadow * max(NdotL, 0.22) * max(sunAbove, 0.26));
-    color = mix(color, foamLit, foam);
+        float foam = clamp(max(max(shoreFoam * 0.82, waterfallFoam), max(waveCrestFoam, rapidFoam)), 0.0, 0.94);
+        vec3 foamLit = vec3(0.93, 0.97, 1.0) * (0.36 + 0.68 * shadow * max(NdotL, 0.22) * max(sunAbove, 0.26));
+        color = mix(color, foamLit, foam);
+    }
 
     // [4] CRYO-LOCK: sculpted crystalline translucent aquamarine cryo-ice with preserved ocean depth & specular sheen!
     if (jellify > 0.02) {

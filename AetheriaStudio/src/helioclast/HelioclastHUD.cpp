@@ -469,16 +469,16 @@ HelioHudActions HelioclastHUD::Draw(
         const float popW = 248.0f;
         const float rightLimit = sim.FindConstruct(sim.SelectedConstructId()) ? (sw - 308.0f) : (sw - 14.0f);
         ImVec2 aP0(std::max(14.0f, std::min(tP1.x - 320.0f, rightLimit - popW)), 60.0f);
-        ImVec2 aP1(aP0.x + popW, aP0.y + 128.0f);
+        ImVec2 aP1(aP0.x + popW, aP0.y + 216.0f);
         ImGui::SetNextWindowPos(aP0, ImGuiCond_Always);
-        ImGui::SetNextWindowSize(ImVec2(popW, 128.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(popW, 216.0f), ImGuiCond_Always);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 10.0f));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
         ImGui::SetNextWindowBgAlpha(0.0f);
         if (ImGui::Begin("##HelioAudioPop", nullptr, wFlags)) {
             ImDrawList* dl = ImGui::GetWindowDrawList();
             DrawPanel(dl, aP0, aP1, pal::BronzeBright, 8.0f, 244);
-            DrawFontText(dl, fonts.small, ImVec2(aP0.x + 12.0f, aP0.y + 10.0f), pal::BronzeBright, "AUDIO & MUSIC");
+            DrawFontText(dl, fonts.small, ImVec2(aP0.x + 12.0f, aP0.y + 10.0f), pal::BronzeBright, "AUDIO & GRAPHICS");
             ImGui::SetCursorScreenPos(ImVec2(aP0.x + 12.0f, aP0.y + 34.0f));
             ImGui::BeginGroup();
             ImGui::Checkbox("Mute Audio", &config.audioMuted);
@@ -491,6 +491,23 @@ HelioHudActions HelioclastHUD::Draw(
             float musicPct = config.musicVolume * 100.0f;
             if (ImGui::SliderFloat("##HMusic", &musicPct, 0.0f, 100.0f, "Music %.0f%%")) {
                 config.musicVolume = musicPct * 0.01f;
+            }
+            ImGui::Spacing();
+            ImGui::TextColored(ImVec4(0.95f, 0.80f, 0.48f, 1.0f), "Quality: %s", GraphicsQualityName(config.quality));
+            const char* qLbl[4] = {"Low", "Med", "High", "Ultra"};
+            for (int qi = 0; qi < 4; ++qi) {
+                if (qi > 0) ImGui::SameLine(0.0f, 4.0f);
+                bool activeQ = (static_cast<int>(config.quality) == qi);
+                if (activeQ) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.10f, 0.56f, 0.40f, 1.0f));
+                if (ImGui::Button(qLbl[qi], ImVec2(53.0f, 22.0f))) {
+                    ApplyGraphicsQualityPreset(config, static_cast<GraphicsQuality>(qi));
+                }
+                if (activeQ) ImGui::PopStyleColor();
+            }
+            ImGui::SetNextItemWidth(224.0f);
+            float hScale = config.renderScale * 100.0f;
+            if (ImGui::SliderFloat("##HScale", &hScale, 60.0f, 100.0f, "3D Scale %.0f%%")) {
+                config.renderScale = std::clamp(hScale * 0.01f, 0.60f, 1.0f);
             }
             ImGui::EndGroup();
         }

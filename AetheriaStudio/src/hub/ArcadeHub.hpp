@@ -13,6 +13,7 @@ struct ProfileStats {
     int helioBestWave = 1;
     int helioBossesDefeated = 0;
     int helioHighScore = 0;
+    int savedGraphicsQuality = -1; // -1 = auto-detect from GPU, 0=Low, 1=Medium, 2=High, 3=Ultra
 };
 
 struct HubActions {

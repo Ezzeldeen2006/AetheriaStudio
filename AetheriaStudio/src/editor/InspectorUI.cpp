@@ -278,6 +278,16 @@ InspectorActions InspectorUI::Draw(
 
         if (ImGui::CollapsingHeader("Orbital Sun & Render Passes", ImGuiTreeNodeFlags_DefaultOpen)) {
             ImGui::PushItemWidth(130.0f);
+            int qIdx = static_cast<int>(config.quality);
+            const char* qItems[] = {"Low (Integrated/Laptop)", "Medium (Balanced)", "High (Discrete GPU)", "Ultra (Max Fidelity)"};
+            if (ImGui::Combo("Quality", &qIdx, qItems, 4)) {
+                ApplyGraphicsQualityPreset(config, static_cast<GraphicsQuality>(qIdx));
+            }
+            float rsPct = config.renderScale * 100.0f;
+            if (ImGui::SliderFloat("3D Scale", &rsPct, 55.0f, 100.0f, "%.0f%%")) {
+                config.renderScale = std::clamp(rsPct * 0.01f, 0.55f, 1.0f);
+            }
+            ImGui::TextDisabled("Internal: %dx%d | CSM: %dpx", renderer.RenderWidth(), renderer.RenderHeight(), config.csmResolution);
             ImGui::SliderFloat("Sun Azimuth", &config.sunAzimuthDeg, -180.0f, 180.0f, "%.1f deg");
             ImGui::SliderFloat("Sun Elevation", &config.sunElevationDeg, -14.0f, 85.0f, "%.1f deg");
             ImGui::SliderFloat("Sun Intensity", &config.sunIntensity, 0.2f, 10.0f, "%.2f");

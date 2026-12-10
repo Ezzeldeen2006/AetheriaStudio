@@ -27,7 +27,7 @@ struct alignas(16) LightingUBO {
     glm::vec4 skyZenith{0.09f, 0.27f, 0.58f, 0.0005f};         // rgb = zenith, w = shadowBiasBase
     glm::vec4 skyHorizon{0.55f, 0.72f, 0.88f, 0.0018f};        // rgb = horizon, w = shadowSlopeBias
     glm::vec4 groundAmbient{0.07f, 0.06f, 0.05f, 0.0f};        // rgb = ground bounce, w = seaLevel
-    glm::vec4 featureFlags{1.0f, 1.0f, 1.0f, 0.045f};          // x = enableIBL, y = enableGTAO, z = enableVolumetrics, w = bloomStrength
+    glm::vec4 featureFlags{1.0f, 1.0f, 1.0f, 2.0f};            // x = enableIBL, y = enableGTAO, z = enableVolumetrics, w = qualityTier (0..3)
 };
 static_assert(sizeof(LightingUBO) % 16 == 0, "LightingUBO must be 16-byte aligned");
 

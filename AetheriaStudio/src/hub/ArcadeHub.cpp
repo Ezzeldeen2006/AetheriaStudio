@@ -93,6 +93,7 @@ void ArcadeHub::LoadProfile() {
         profile_.helioBestWave = j.value("helio_best_wave", 1);
         profile_.helioBossesDefeated = j.value("helio_bosses_defeated", 0);
         profile_.helioHighScore = j.value("helio_high_score", 0);
+        profile_.savedGraphicsQuality = j.value("graphics_quality", -1);
     } catch (...) {}
 }
 
@@ -103,7 +104,8 @@ void ArcadeHub::SaveProfile() const {
             {"primordia_stars", profile_.primordiaStars},
             {"helio_best_wave", profile_.helioBestWave},
             {"helio_bosses_defeated", profile_.helioBossesDefeated},
-            {"helio_high_score", profile_.helioHighScore}
+            {"helio_high_score", profile_.helioHighScore},
+            {"graphics_quality", profile_.savedGraphicsQuality}
         };
         std::ofstream f("data/profile_save.json");
         f << j.dump(2);
@@ -175,9 +177,19 @@ HubActions ArcadeHub::Draw(RenderConfig& config, const story::StoryState& storyS
         std::snprintf(profBuf, sizeof(profBuf), "War Effort: %d%%  |  Stars: %d/36  |  Wave: %d",
                       war.overallWarPct, profile_.primordiaStars, profile_.helioBestWave);
         ImVec2 pSz = CalcSz(fonts.small, profBuf);
-        const float profX = sw - pSz.x - 284.0f;
+        const float profX = sw - pSz.x - 392.0f;
         if (profX > tx + 10.0f) {
             DrawTxt(dl, fonts.small, ImVec2(profX, 19.0f), pal::MutedText, profBuf);
+        }
+
+        char gfxLbl[32];
+        std::snprintf(gfxLbl, sizeof(gfxLbl), "GFX: %s", GraphicsQualityName(config.quality));
+        if (DrawHubPill("##HubGfx", ImVec2(sw - 380.0f, 11.0f), ImVec2(100.0f, 32.0f),
+                        gfxLbl, pal::EmeraldPlay, true, fonts.small, dl)) {
+            int nextQ = (static_cast<int>(config.quality) + 1) % 4;
+            ApplyGraphicsQualityPreset(config, static_cast<GraphicsQuality>(nextQ));
+            profile_.savedGraphicsQuality = nextQ;
+            SaveProfile();
         }
 
         const bool musicOn = (!config.audioMuted && config.musicVolume > 0.05f);

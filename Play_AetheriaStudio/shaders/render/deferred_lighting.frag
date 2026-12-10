@@ -38,11 +38,13 @@ vec3 EvaluateLavaBounceLight(vec3 worldPos, vec3 N) {
         vec2( 1.0,  0.0), vec2(-1.0,  0.0), vec2( 0.0,  1.0), vec2( 0.0, -1.0),
         vec2( 0.7,  0.7), vec2(-0.7,  0.7), vec2( 0.7, -0.7), vec2(-0.7, -0.7)
     );
+    int tapCount = (uFeatureFlags.w < 1.5) ? 4 : 8;
+    float tapNorm = (tapCount == 4) ? 2.0 : 1.0;
     float radUv = 14.0 / max(worldSize, 1.0);
     // Attenuate vertical bounce gently on towering peaks far above low lava flows
     float elevAtten = 1.0 - smoothstep(42.0, 88.0, worldPos.y - uGroundAmbient.w) * 0.55;
     vec3 bounce = vec3(0.0);
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < tapCount; ++i) {
         vec2 suv = clamp(uv + ring[i] * radUv, vec2(0.0), vec2(1.0));
         vec2 lt = texture(uLavaHT, suv).rg;
         vec2 ob = texture(uObsidian, suv).rg;
@@ -53,7 +55,7 @@ vec3 EvaluateLavaBounceLight(vec3 worldPos, vec3 N) {
             bounce += vec3(1.0, 0.32, 0.05) * glow * ndl;
         }
     }
-    return bounce * 0.48 * elevAtten;
+    return bounce * 0.48 * tapNorm * elevAtten;
 }
 
 // Procedural branching sky lightning bolt + sheet cloud illumination during storms!
@@ -158,8 +160,9 @@ void main() {
         ambient = (1.0 - metallic) * albedo * hemi * 0.46 * ao;
     }
 
-    // Dynamic molten lava environmental glow (dramatic at dusk & night!)
-    vec3 lavaGlow = EvaluateLavaBounceLight(worldPos, N) * albedo;
+    // Dynamic molten lava environmental glow (skip beyond 520m fog distance!)
+    float dist = length(worldPos - uCameraPosNear.xyz);
+    vec3 lavaGlow = (dist < 520.0) ? (EvaluateLavaBounceLight(worldPos, N) * albedo) : vec3(0.0);
 
     // Real-time directional storm lightning illumination across terrain & wet volcanic cliffs
     vec3 lightningLo = vec3(0.0);
@@ -174,7 +177,6 @@ void main() {
     vec3 color = directLo + ambient + lavaGlow + lightningLo + emissive;
 
     // Smooth horizon aerial perspective (matches water horizon seamlessly without sun-disc smear)
-    float dist = length(worldPos - uCameraPosNear.xyz);
     float fogFactor = 1.0 - exp(-pow(max(dist - 420.0, 0.0) * 0.00058, 1.55));
     vec3 rayDir = SafeNormalize(worldPos - uCameraPosNear.xyz, vec3(0.0, 0.0, 1.0));
     vec3 fogColor = EvaluateFogSky(vec3(rayDir.x, max(rayDir.y, 0.015), rayDir.z), L,

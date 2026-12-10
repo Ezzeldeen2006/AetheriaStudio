@@ -672,8 +672,8 @@ void GameHUD::DrawLiveMinimap(
 }
 
 void GameHUD::DrawQuickSettingsPopover(float sw, float sh, RenderConfig& config, const editor::UiFonts& fonts, HudActions& actions) const {
-    const float w = 264.0f;
-    const float h = 252.0f;
+    const float w = 276.0f;
+    const float h = 336.0f;
     ImVec2 p0(std::max(16.0f, sw - 462.0f), 52.0f);
     if (p0.x + w > sw - 196.0f) p0.x = std::max(16.0f, sw - 196.0f - w);
     if (p0.y + h > sh - 14.0f) p0.y = sh - h - 14.0f;
@@ -705,6 +705,27 @@ void GameHUD::DrawQuickSettingsPopover(float sw, float sh, RenderConfig& config,
         float musicPct = config.musicVolume * 100.0f;
         if (ImGui::SliderFloat("##MusicVol", &musicPct, 0.0f, 100.0f, "Music %.0f%%")) {
             config.musicVolume = musicPct * 0.01f;
+        }
+        ImGui::Separator();
+        ImGui::TextColored(ImVec4(0.95f, 0.80f, 0.48f, 1.0f), "Graphics Quality (%s)", GraphicsQualityName(config.quality));
+        const char* qLabels[4] = {"Low", "Med", "High", "Ultra"};
+        const float qBtnW = (w - 28.0f - 12.0f) * 0.25f;
+        for (int qi = 0; qi < 4; ++qi) {
+            if (qi > 0) ImGui::SameLine(0.0f, 4.0f);
+            bool activeQ = (static_cast<int>(config.quality) == qi);
+            if (activeQ) {
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.10f, 0.56f, 0.40f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.14f, 0.68f, 0.48f, 1.0f));
+            }
+            if (ImGui::Button(qLabels[qi], ImVec2(qBtnW, 24.0f))) {
+                ApplyGraphicsQualityPreset(config, static_cast<GraphicsQuality>(qi));
+            }
+            if (activeQ) ImGui::PopStyleColor(2);
+        }
+        ImGui::SetNextItemWidth(w - 28.0f);
+        float scalePct = config.renderScale * 100.0f;
+        if (ImGui::SliderFloat("##RenderScale", &scalePct, 60.0f, 100.0f, "3D Scale %.0f%%")) {
+            config.renderScale = std::clamp(scalePct * 0.01f, 0.60f, 1.0f);
         }
         ImGui::Checkbox("Volumetric Sun Shafts", &config.enableVolumetrics);
         ImGui::Checkbox("AgX Bloom & Atmosphere", &config.enableBloom);

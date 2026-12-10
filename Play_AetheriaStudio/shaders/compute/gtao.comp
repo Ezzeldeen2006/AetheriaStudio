@@ -48,8 +48,9 @@ void main() {
 
     float randAngle = InterleavedGradientNoise(vec2(px)) * 2.0 * PI;
     float occ = 0.0;
-    const int kDirs = 6;
-    const int kSteps = 3;
+    int qTier = int(uFeatureFlags.w + 0.5);
+    int kDirs  = (qTier >= 3) ? 6 : 4;
+    int kSteps = (qTier >= 2) ? 3 : 2;
 
     for (int d = 0; d < kDirs; ++d) {
         float ang = randAngle + (float(d) / float(kDirs)) * 2.0 * PI;

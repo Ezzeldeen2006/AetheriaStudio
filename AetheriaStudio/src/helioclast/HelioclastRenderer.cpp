@@ -756,6 +756,11 @@ void HelioclastRenderer::RenderFrame(
     rhi::LightingUBO lightUbo{};
     lightUbo.sunDirIntensity = glm::vec4(sunDir, 3.4f);
     lightUbo.sunColor = glm::vec4(1.0f, 0.92f, 0.78f, 0.0f);
+    lightUbo.featureFlags = glm::vec4(
+        config.enableIBL ? 1.0f : 0.0f,
+        config.enableGTAO ? 1.0f : 0.0f,
+        config.enableVolumetrics ? 1.0f : 0.0f,
+        static_cast<float>(static_cast<int>(config.quality)));
     uboLighting_.SubData(0, sizeof(lightUbo), &lightUbo);
 
     rhi::PostFxUBO pfxUbo{};
@@ -799,20 +804,7 @@ void HelioclastRenderer::RenderFrame(
     glClearDepth(0.0);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-    // 0. Celestial Nebula & Starfield Sky Dome
-    if (profiler) profiler->BeginPass("Helio_Sky");
-    if (GLuint progSky = shaders.Get("helio_sky")) {
-        glDisable(GL_DEPTH_TEST);
-        glDepthMask(GL_FALSE);
-        glDisable(GL_CULL_FACE);
-        glDisable(GL_BLEND);
-        glUseProgram(progSky);
-        glBindVertexArray(fullscreenVao_.Id());
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-    }
-    if (profiler) profiler->EndPass();
-
-    // 1. Render Foundry Geometry into Reversed-Z HDR FBO
+    // 1. Render Opaque Foundry Geometry into Reversed-Z HDR FBO FIRST (so Sky uses Early-Z depth==0 rejection!)
     if (profiler) profiler->BeginPass("Helio_Geometry");
     glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_TRUE);
@@ -1165,8 +1157,30 @@ void HelioclastRenderer::RenderFrame(
             }
         }
 
-        // Translucent Crimson NO-BUILD Corridor Ribbons + Holographic 3D Placement Ghost
-        if (overlay && (overlay->showNoBuildZones || overlay->showGhost)) {
+    }
+    if (profiler) profiler->EndPass();
+
+    // 1b. Celestial Nebula, Starfield & Planet Veridia Sky Dome (Early-Z GL_EQUAL at z=0.0 skips all opaque deck pixels!)
+    if (profiler) profiler->BeginPass("Helio_Sky");
+    if (GLuint progSky = shaders.Get("helio_sky")) {
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_EQUAL);
+        glDepthMask(GL_FALSE);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_BLEND);
+        glUseProgram(progSky);
+        glBindVertexArray(fullscreenVao_.Id());
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glDepthFunc(GL_GREATER);
+    }
+    if (profiler) profiler->EndPass();
+
+    // 1c. Translucent Crimson NO-BUILD Corridor Ribbons + Holographic 3D Placement Ghost (blends over both deck & sky!)
+    if (overlay && (overlay->showNoBuildZones || overlay->showGhost)) {
+        if (GLuint progFoundry = shaders.Get("helio_foundry")) {
+            glUseProgram(progFoundry);
+            glEnable(GL_DEPTH_TEST);
+            glDepthFunc(GL_GREATER);
             glEnable(GL_BLEND);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             glDepthMask(GL_FALSE);
@@ -1220,7 +1234,6 @@ void HelioclastRenderer::RenderFrame(
             glDisable(GL_BLEND);
         }
     }
-    if (profiler) profiler->EndPass();
 
     // 2. Raymarched Singularity Cores (Central Solar Heart + Apex Singularities)
     if (profiler) profiler->BeginPass("Helio_Beams");

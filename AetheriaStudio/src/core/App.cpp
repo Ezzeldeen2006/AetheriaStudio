@@ -789,7 +789,14 @@ void App::ApplyCliOverrides(const harness::CliOptions& cli) {
     renderConfig_.debugView = ParseDebugView(cli.initialView);
     for (const auto& [k, v] : cli.overrides) {
         try {
-            if (k == "sun.azimuth") renderConfig_.sunAzimuthDeg = std::stof(v);
+            if (k == "quality") {
+                if (v == "low" || v == "0") ApplyGraphicsQualityPreset(renderConfig_, GraphicsQuality::Low);
+                else if (v == "medium" || v == "med" || v == "1") ApplyGraphicsQualityPreset(renderConfig_, GraphicsQuality::Medium);
+                else if (v == "high" || v == "2") ApplyGraphicsQualityPreset(renderConfig_, GraphicsQuality::High);
+                else if (v == "ultra" || v == "3") ApplyGraphicsQualityPreset(renderConfig_, GraphicsQuality::Ultra);
+            } else if (k == "render.scale") {
+                renderConfig_.renderScale = std::clamp(std::stof(v), 0.50f, 1.0f);
+            } else if (k == "sun.azimuth") renderConfig_.sunAzimuthDeg = std::stof(v);
             else if (k == "sun.elevation") renderConfig_.sunElevationDeg = std::stof(v);
             else if (k == "sun.intensity") renderConfig_.sunIntensity = std::stof(v);
             else if (k == "exposure") renderConfig_.exposure = std::stof(v);
@@ -1866,6 +1873,18 @@ int App::Run(const harness::CliOptions& cli) {
 
     arcadeHub_.LoadProfile();
     arcadeHub_.SetActiveTab(cli.hubTab);
+    if (cli.headless) {
+        ApplyGraphicsQualityPreset(renderConfig_, GraphicsQuality::High);
+    } else if (arcadeHub_.Profile().savedGraphicsQuality >= 0 && arcadeHub_.Profile().savedGraphicsQuality <= 3) {
+        ApplyGraphicsQualityPreset(renderConfig_, static_cast<GraphicsQuality>(arcadeHub_.Profile().savedGraphicsQuality));
+    } else {
+        const GraphicsQuality autoQ = DetectRecommendedQuality(glContext_.Vendor(), glContext_.Renderer());
+        ApplyGraphicsQualityPreset(renderConfig_, autoQ);
+        Logger::Instance().Info(
+            std::string("Auto-detected Graphics Quality: ") + GraphicsQualityName(autoQ) +
+            " (3D Scale " + std::to_string(static_cast<int>(std::lround(renderConfig_.renderScale * 100.0f))) +
+            "%, CSM " + std::to_string(renderConfig_.csmResolution) + "px) for GPU: " + glContext_.Renderer());
+    }
     story_.State().Load();
     story_.State().SyncToConfig(renderConfig_);
     cutsceneUi_.Initialize();
@@ -2093,8 +2112,11 @@ int App::Run(const harness::CliOptions& cli) {
                 hangPreviewWasPrim_ = false;
             }
 
+            const float rScale = std::clamp(renderConfig_.renderScale, 0.50f, 1.0f);
+            const int rw = std::max(64, static_cast<int>(std::lround(static_cast<float>(fbW) * rScale)));
+            const int rh = std::max(64, static_cast<int>(std::lround(static_cast<float>(fbH) * rScale)));
             if (previewPrimordia) {
-                renderer_.Resize(fbW, fbH);
+                renderer_.Resize(rw, rh);
                 camera_.SetViewport(fbW, fbH);
                 if (hangarPrimPreview) {
                     camera_.Orbit(cdt * 9.0f, 0.0f);
@@ -2116,7 +2138,8 @@ int App::Run(const harness::CliOptions& cli) {
                 renderer_.RenderFrame(camera_, renderConfig_, timeStep_.SimTime(), shaders_, profiler_);
                 profiler_.EndFrame();
             } else {
-                helioRenderer_.Resize(fbW, fbH);
+                helioRenderer_.Resize(rw, rh);
+                renderer_.PostFx().Resize(rw, rh);
                 helioCamera_.SetViewport(fbW, fbH);
                 helioCamera_.Orbit(cdt * 8.0f, 0.0f);
                 helioCamera_.Update(cdt);
@@ -2378,7 +2401,11 @@ int App::Run(const harness::CliOptions& cli) {
         // =====================================================================
         if (activeExp_ == ActiveExperience::Helioclast) {
             if (!renderConfig_.inspectorOpen) {
-                helioRenderer_.Resize(fbW, fbH);
+                const float rScale = std::clamp(renderConfig_.renderScale, 0.50f, 1.0f);
+                const int rw = std::max(64, static_cast<int>(std::lround(static_cast<float>(fbW) * rScale)));
+                const int rh = std::max(64, static_cast<int>(std::lround(static_cast<float>(fbH) * rScale)));
+                helioRenderer_.Resize(rw, rh);
+                renderer_.PostFx().Resize(rw, rh);
                 helioCamera_.SetViewport(fbW, fbH);
             }
             const float helioCdt = cli.headless ? static_cast<float>(TimeStep::kFixedDt) : static_cast<float>(rawDt);
@@ -2756,7 +2783,10 @@ int App::Run(const harness::CliOptions& cli) {
         }
 
         if (!renderConfig_.inspectorOpen) {
-            renderer_.Resize(fbW, fbH);
+            const float rScale = std::clamp(renderConfig_.renderScale, 0.50f, 1.0f);
+            const int rw = std::max(64, static_cast<int>(std::lround(static_cast<float>(fbW) * rScale)));
+            const int rh = std::max(64, static_cast<int>(std::lround(static_cast<float>(fbH) * rScale)));
+            renderer_.Resize(rw, rh);
             camera_.SetViewport(fbW, fbH);
         }
 
