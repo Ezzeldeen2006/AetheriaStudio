@@ -37,11 +37,21 @@ bool BreathController::UpdateCursorFromMouse(
     glm::mat4 invVP = glm::inverse(camera.GetStandardProj() * camera.GetView());
     glm::vec4 nearPt = invVP * glm::vec4(ndcX, ndcY, -1.0f, 1.0f);
     glm::vec4 farPt  = invVP * glm::vec4(ndcX, ndcY,  1.0f, 1.0f);
+    if (std::abs(nearPt.w) < 1e-5f || std::abs(farPt.w) < 1e-5f) {
+        state_.cursorValid = false;
+        return false;
+    }
     nearPt /= nearPt.w;
     farPt  /= farPt.w;
 
     glm::vec3 ro = glm::vec3(nearPt);
-    glm::vec3 rd = glm::normalize(glm::vec3(farPt - nearPt));
+    glm::vec3 rayDiff = glm::vec3(farPt - nearPt);
+    float rayLen = glm::length(rayDiff);
+    if (!std::isfinite(rayLen) || rayLen < 1e-5f) {
+        state_.cursorValid = false;
+        return false;
+    }
+    glm::vec3 rd = rayDiff / rayLen;
 
     const float halfWorld = hf.params.worldSize * 0.5f;
     const float seaLevel  = hf.params.seaLevel;
@@ -89,6 +99,10 @@ bool BreathController::UpdateCursorFromMouse(
 
     if (hit) {
         glm::vec3 wp = ro + rd * hitT;
+        if (!std::isfinite(wp.x) || !std::isfinite(wp.z)) {
+            state_.cursorValid = false;
+            return false;
+        }
         float limit = halfWorld - 4.0f;
         state_.cursorXZ.x = std::clamp(wp.x, -limit, limit);
         state_.cursorXZ.y = std::clamp(wp.z, -limit, limit);
@@ -110,6 +124,7 @@ void BreathController::SetCursorWorldXZ(float worldX, float worldZ, const sim::I
 
 void BreathController::SyncGpuCursorProbe(const glm::vec4& cursorSample, float seaLevel) {
     lastCursorProbe_ = cursorSample;
+    seaLevel_ = seaLevel;
     hasGpuProbe_ = true;
     float surf = cursorSample.x + std::max(cursorSample.z, cursorSample.w);
     if (std::isfinite(surf)) {
@@ -150,19 +165,31 @@ BreathMaterial BreathController::ResolveInhaleMaterial() const noexcept {
     if (state_.pickupFilter != BreathMaterial::None) {
         return state_.pickupFilter;
     }
-    // In Auto mode, keep topping up the same carried element if > 2% full
+    // In Auto mode, keep topping up the same carried element ONLY if that element is actually drawable under cursor;
+    // otherwise smoothly switch to whatever element is directly under the player's cursor so LMB never locks out!
     if (state_.fill > 0.02f && state_.carried != BreathMaterial::None) {
-        return state_.carried;
+        bool carriedDrawable = true;
+        if (hasGpuProbe_) {
+            if (state_.carried == BreathMaterial::Lava && lastCursorProbe_.w < 0.02f) carriedDrawable = false;
+            else if (state_.carried == BreathMaterial::Water && lastCursorProbe_.z < 0.03f) carriedDrawable = false;
+            else if ((state_.carried == BreathMaterial::Sand || state_.carried == BreathMaterial::Soil) &&
+                     lastCursorProbe_.y < 0.01f && lastCursorProbe_.x <= seaLevel_ + 0.10f) {
+                carriedDrawable = false;
+            }
+        }
+        if (carriedDrawable) {
+            return state_.carried;
+        }
     }
     // Auto-detect from live GPU cursor probe (Lava > Water > Sand > Soil)
     if (hasGpuProbe_) {
         if (lastCursorProbe_.w > 0.04f) return BreathMaterial::Lava;
         if (lastCursorProbe_.z > 0.08f) return BreathMaterial::Water;
         if (lastCursorProbe_.y > 0.04f) return BreathMaterial::Sand;
-        if (lastCursorProbe_.x > 0.15f) return BreathMaterial::Soil;
+        if (lastCursorProbe_.x > seaLevel_ + 0.15f) return BreathMaterial::Soil;
         return BreathMaterial::Sand;
     }
-    return (state_.cursorY <= 0.15f) ? BreathMaterial::Water : BreathMaterial::Sand;
+    return (state_.cursorY <= seaLevel_ + 0.15f) ? BreathMaterial::Water : BreathMaterial::Sand;
 }
 
 rhi::BrushUBO BreathController::StepTick(bool wantInhale, bool wantExhale, float dt) {
@@ -190,11 +217,11 @@ rhi::BrushUBO BreathController::StepTick(bool wantInhale, bool wantExhale, float
     if (wantInhale && state_.fill < 0.999f) {
         BreathMaterial mat = ResolveInhaleMaterial();
         bool canDraw = true;
-        if (hasGpuProbe_ && scriptedTicksLeft_ == 0) {
+        if (hasGpuProbe_ && !scriptedActive) {
             if (mat == BreathMaterial::Lava && lastCursorProbe_.w < 0.02f) canDraw = false;
             else if (mat == BreathMaterial::Water && lastCursorProbe_.z < 0.03f) canDraw = false;
             else if ((mat == BreathMaterial::Sand || mat == BreathMaterial::Soil) &&
-                     lastCursorProbe_.y < 0.01f && lastCursorProbe_.x <= 0.10f) {
+                     lastCursorProbe_.y < 0.01f && lastCursorProbe_.x <= seaLevel_ + 0.10f) {
                 canDraw = false;
             }
         }

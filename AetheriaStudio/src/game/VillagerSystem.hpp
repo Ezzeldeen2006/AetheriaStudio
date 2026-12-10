@@ -68,6 +68,7 @@ struct LivingAgent {
     int targetTotemIdx = -1;
     glm::vec2 wanderTargetXZ{0.0f};
     float waitTimer = 0.0f;
+    float strandedTimer = 0.0f;
     float pathCursor = 0.0f;     // progress along Totem bfsPathXZ [0..N-1]
     int ritualSlot = 0;          // 0..4 around Totem circle
 

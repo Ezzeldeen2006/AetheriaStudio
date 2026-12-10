@@ -124,7 +124,7 @@ public:
 
     void Initialize(int arenaIdx = 0, bool sandboxMode = false);
 
-    HelioTickOutput StepTick(float dt);
+    HelioTickOutput StepTick(float dt, int manualAimConstructId = -1, bool freezeCombat = false);
 
     static const char* PlacementStatusText(PlacementStatus s) noexcept;
     PlacementStatus CheckPlacement(glm::vec2 posXZ, int ignoreConstructId = -1) const noexcept;
@@ -172,6 +172,7 @@ public:
     int ArenaIndex() const noexcept { return arenaIdx_; }
     const char* ArenaName() const noexcept;
     bool IsSandbox() const noexcept { return sandboxMode_; }
+    bool IsBossShowcase() const noexcept { return isBossShowcase_; }
     bool IsEndless() const noexcept { return endlessMode_; }
     void SetEndless(bool e) noexcept { endlessMode_ = e; }
     void ContinueEndless();
@@ -267,6 +268,7 @@ private:
     int highScore_ = 0;
     int arenaIdx_ = 0;
     bool sandboxMode_ = false;
+    bool isBossShowcase_ = false;
     bool endlessMode_ = false;
     bool autoStartWaves_ = true;
     bool waitingForFirstWave_ = true;
@@ -293,6 +295,7 @@ private:
     glm::vec2 orbitalStrikePosXZ_{0.0f};
     float reactionPulseTimer_ = 0.0f;
     float reactionAudioCooldown_ = 0.0f;
+    float bossDisruptCooldown_ = 0.0f;
     float beamParticleTimer_ = 0.0f;
 
     int comboCount_ = 0;
@@ -302,7 +305,7 @@ private:
     int nextConstructId_ = 1;
     int nextEnemyId_ = 1;
     int selectedConstructId_ = -1;
-    int bestWaveReached_ = 1;
+    int bestWaveReached_ = 0;
     int bossesDefeated_ = 0;
     int thermalShocksTotal_ = 0;
     float loadoutWattageMult_ = 1.0f;

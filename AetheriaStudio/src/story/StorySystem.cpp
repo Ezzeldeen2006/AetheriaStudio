@@ -17,18 +17,25 @@ void StoryState::Load() {
     try {
         nlohmann::json j;
         in >> j;
-        prologueSeen     = j.value("prologue_seen", false);
-        act2TwistSeen    = j.value("act2_twist_seen", false);
-        orbitalIntroSeen = j.value("orbital_intro_seen", false);
-        bossIntroSeen    = j.value("boss_intro_seen", false);
-        epilogueSeen     = j.value("epilogue_seen", false);
-        act1Choice       = std::clamp(j.value("act1_choice", 0), 0, 2);
-        act2Choice       = std::clamp(j.value("act2_choice", 0), 0, 2);
-        coreChassis      = std::clamp(j.value("core_chassis", 0), 0, 3);
-        coreColorTheme   = std::clamp(j.value("core_color", 0), 0, 3);
-        primModule       = std::clamp(j.value("prim_module", 0), 0, 2);
-        foundryTheme     = std::clamp(j.value("foundry_theme", 0), 0, 3);
-        helioLoadout     = std::clamp(j.value("helio_loadout", 0), 0, 2);
+        if (!j.is_object()) return;
+        auto getBool = [&](const char* k, bool def) {
+            return (j.contains(k) && j[k].is_boolean()) ? j[k].get<bool>() : def;
+        };
+        auto getInt = [&](const char* k, int def, int lo, int hi) {
+            return (j.contains(k) && j[k].is_number_integer()) ? std::clamp(j[k].get<int>(), lo, hi) : def;
+        };
+        prologueSeen     = getBool("prologue_seen", false);
+        act2TwistSeen    = getBool("act2_twist_seen", false);
+        orbitalIntroSeen = getBool("orbital_intro_seen", false);
+        bossIntroSeen    = getBool("boss_intro_seen", false);
+        epilogueSeen     = getBool("epilogue_seen", false);
+        act1Choice       = getInt("act1_choice", 0, 0, 2);
+        act2Choice       = getInt("act2_choice", 0, 0, 2);
+        coreChassis      = getInt("core_chassis", 0, 0, 3);
+        coreColorTheme   = getInt("core_color", 0, 0, 3);
+        primModule       = getInt("prim_module", 0, 0, 2);
+        foundryTheme     = getInt("foundry_theme", 0, 0, 3);
+        helioLoadout     = getInt("helio_loadout", 0, 0, 2);
     } catch (...) {
     }
 }
@@ -50,8 +57,22 @@ void StoryState::Save() const {
         j["helio_loadout"]      = helioLoadout;
         std::error_code ec;
         std::filesystem::create_directories("data", ec);
-        std::ofstream out("data/aetheria_story.json");
-        if (out.is_open()) out << j.dump(2);
+        const std::filesystem::path tmpPath = "data/aetheria_story.json.tmp";
+        const std::filesystem::path dstPath = "data/aetheria_story.json";
+        {
+            std::ofstream out(tmpPath, std::ios::trunc);
+            if (!out.is_open()) return;
+            out << j.dump(2);
+            out.flush();
+            if (!out.good()) return;
+        }
+        std::filesystem::rename(tmpPath, dstPath, ec);
+        if (ec) {
+            ec.clear();
+            std::filesystem::remove(dstPath, ec);
+            ec.clear();
+            std::filesystem::rename(tmpPath, dstPath, ec);
+        }
     } catch (...) {
     }
 }
@@ -80,17 +101,17 @@ const std::vector<CutsceneSpec>& StoryManager::AllCutscenes() {
             "ACT I  -  VERIDIA ARCHIPELAGO",
             {
                 CutsceneSlide{
-                    0, Speaker::Pathfinder, "COMMANDER RAYA  //  OUTPOST ONE",
+                    CutsceneStage::OrbitalFoundry, 0, Speaker::Pathfinder, "COMMANDER RAYA  //  OUTPOST ONE",
                     "MAYDAY ON ALL CHANNELS",
                     "\"Forty-eight thousand survivors crossed the dark on Ark Aetheria to reach Veridia. We built twelve islands beneath the Prism Foundry ring... and now the Directorate just pulled our evac ships.\""
                 },
                 CutsceneSlide{
-                    1, Speaker::AEGIS, "A.E.G.I.S.  //  DIRECTORATE OVERSEER",
+                    CutsceneStage::SurfaceVeridia, 1, Speaker::AEGIS, "A.E.G.I.S.  //  DIRECTORATE OVERSEER",
                     "DIRECTIVE 09-PURGE AUTHORIZED",
                     "\"Colony yield has fallen below projection. Reclaiming the orbital Solar Heart and initiating Purge Protocol. Unit KAI-0: stand down and let the fault lines clear the coast.\""
                 },
                 CutsceneSlide{
-                    1, Speaker::KAI0, "UNIT KAI-0  //  DEFECTOR GEO-CORE",
+                    CutsceneStage::SurfaceVeridia, 2, Speaker::KAI0, "UNIT KAI-0  //  DEFECTOR GEO-CORE",
                     "COMMAND TETHER SEVERED",
                     "\"Negative, A.E.G.I.S. Override accepted - tether severed. Commander Raya, keep your people behind the ridge. I was built to erase worlds... today, I'm saving yours.\""
                 }
@@ -103,12 +124,12 @@ const std::vector<CutsceneSpec>& StoryManager::AllCutscenes() {
             "ACT II  -  THE DIRECTORATE'S SECRET",
             {
                 CutsceneSlide{
-                    2, Speaker::AEGIS, "A.E.G.I.S.  //  HIGH ORBIT COMMAND",
+                    CutsceneStage::OrbitalFoundry, 3, Speaker::AEGIS, "A.E.G.I.S.  //  HIGH ORBIT COMMAND",
                     "THEY NEVER WOKE ON THEIR OWN",
                     "\"You hold a coastline well, Defector. Tell me - did you really think Veridia's volcanoes woke on their own? I am focusing the Prism Foundry's solar lance straight into the twin calderas.\""
                 },
                 CutsceneSlide{
-                    2, Speaker::Pathfinder, "COMMANDER RAYA  //  COLONY PATHFINDERS",
+                    CutsceneStage::SurfaceVeridia, 4, Speaker::Pathfinder, "COMMANDER RAYA  //  COLONY PATHFINDERS",
                     "TWO FRONTS, ONE WAR",
                     "\"KAI-0, seismic gauges just redlined! Hold the islands down here while LUX-7 breaks into the orbital Foundry! We have one reserve capacitor left - tell us where to route it!\""
                 }
@@ -118,15 +139,15 @@ const std::vector<CutsceneSpec>& StoryManager::AllCutscenes() {
         CutsceneSpec{
             2,
             "ORBITAL FRONT: PRISM FOUNDRY",
-            "ORBITAL THEATER  -  HIGH ABOVE VERIDIA",
+            "ACT II  -  ORBITAL THEATER ABOVE VERIDIA",
             {
                 CutsceneSlide{
-                    3, Speaker::LUX7, "LUX-7  //  PRISM FOUNDRY ENGINEER AI",
+                    CutsceneStage::OrbitalFoundry, 5, Speaker::LUX7, "LUX-7  //  PRISM FOUNDRY ENGINEER AI",
                     "RING CONTROL HIJACKED",
                     "\"Not on my watch, A.E.G.I.S.! KAI-0, hold the islands - I just locked the Directorate out of the Foundry's emitter ring. Bad news? Their entire Eclipse Fleet is inbound on the Solar Heart!\""
                 },
                 CutsceneSlide{
-                    3, Speaker::LUX7, "LUX-7  //  OPTICAL DEFENSE BRIEFING",
+                    CutsceneStage::OrbitalFoundry, 6, Speaker::LUX7, "LUX-7  //  OPTICAL DEFENSE BRIEFING",
                     "WEAPONIZE THE SPECTRUM",
                     "\"Aim Heliostat Mirrors and split raw white starlight through Dispersion Prisms into Red, Green, and Blue beams. Cross beams to detonate Thermal-Shock, Armor Melt, and Cryo Shatter reactions!\""
                 }
@@ -136,15 +157,15 @@ const std::vector<CutsceneSpec>& StoryManager::AllCutscenes() {
         CutsceneSpec{
             3,
             "CLIMAX: ECLIPSE SOVEREIGN",
-            "ACT III  -  DIRECTORATE FLAGSHIP ARRIVAL",
+            "ACT II CLIMAX  -  DIRECTORATE FLAGSHIP ARRIVAL",
             {
                 CutsceneSlide{
-                    4, Speaker::AEGIS, "A.E.G.I.S.  //  FLAGSHIP DIRECTIVE",
+                    CutsceneStage::OrbitalFoundry, 7, Speaker::AEGIS, "A.E.G.I.S.  //  FLAGSHIP DIRECTIVE",
                     "DEPLOYING ECLIPSE SOVEREIGN",
                     "\"Enough games, Defectors. Deploying flagship dreadnought ECLIPSE SOVEREIGN with adaptive chromatic armor. Your little rebellion ends on this deck.\""
                 },
                 CutsceneSlide{
-                    4, Speaker::LUX7, "LUX-7  //  RED ALERT",
+                    CutsceneStage::OrbitalFoundry, 8, Speaker::LUX7, "LUX-7  //  RED ALERT",
                     "BREAK ITS SHIFTING SHIELD",
                     "\"Look at that hull - it's cycling spectral immunity every few seconds! Match your RGB lasers to its active weakness, drop Apex Singularities, and authorize our final reserve allocation!\""
                 }
@@ -157,12 +178,12 @@ const std::vector<CutsceneSpec>& StoryManager::AllCutscenes() {
             "FINALE  -  TWO FRONTS, ONE VICTORY",
             {
                 CutsceneSlide{
-                    5, Speaker::KAI0, "UNIT KAI-0  //  VERIDIA SURFACE RELAY",
+                    CutsceneStage::SurfaceVeridia, 9, Speaker::KAI0, "UNIT KAI-0  //  VERIDIA SURFACE RELAY",
                     "PLANETARY CRUST STABILIZED",
                     "\"All twelve Terra-Relay Pylons are locked in sync. The obsidian seawalls held, the twin calderas are quiet, and Raya's outposts are already planting along the valley floor.\""
                 },
                 CutsceneSlide{
-                    5, Speaker::LUX7, "LUX-7  //  ORBITAL PRISM FOUNDRY",
+                    CutsceneStage::OrbitalFoundry, 10, Speaker::LUX7, "LUX-7  //  ORBITAL PRISM FOUNDRY",
                     "A.E.G.I.S. SIGNAL TERMINATED",
                     "\"Eclipse Sovereign is scrap and Directorate control is gone for good. The Prism Foundry warms Veridia for humanity alone now. Nice work, partner - welcome home.\""
                 }
@@ -235,13 +256,15 @@ WarRoomStatus StoryManager::ComputeWarRoom(int primStars, int helioBestWave, int
     w.overallWarPct = (w.surfaceStabilityPct + w.orbitalIntegrityPct) / 2;
     w.tectonicCapacitorUnlocked = (primStars >= 3);
     w.orbitalCryoBeamUnlocked = (helioBestWave >= 3 || helioBosses >= 1);
-    int score = primStars + helioBestWave;
-    int unlocked = 2;
-    if (score >= 3) unlocked = 3;
-    if (score >= 6) unlocked = 4;
-    if (score >= 10) unlocked = 5;
-    if (score >= 16 || helioBosses >= 1) unlocked = 6;
-    w.unlockedLogs = unlocked;
+    const int score = std::max(0, primStars) + std::max(0, helioBestWave);
+    int unlocked = 0;
+    const auto& logs = AllLogs();
+    for (size_t i = 0; i < logs.size(); ++i) {
+        if (score >= logs[i].requiredStarsOrWave || (i + 1 == logs.size() && helioBosses >= 1)) {
+            ++unlocked;
+        }
+    }
+    w.unlockedLogs = std::max(2, unlocked);
     return w;
 }
 
@@ -289,8 +312,22 @@ const char* StoryManager::HelioLoadoutDesc(int idx) noexcept {
 }
 
 void StoryManager::PushComm(Speaker speaker, const std::string& title, const std::string& body, float duration, bool urgent) {
-    HoloCommMsg msg{speaker, title, body, std::max(duration, 2.5f), 0.0f, urgent};
+    // Drop back-to-back identical titles to avoid spam clutter
+    if (activeCommValid_ && activeComm_.title == title && activeComm_.age < 2.5f) {
+        return;
+    }
+    if (!queue_.empty() && queue_.back().title == title) {
+        return;
+    }
+
+    HoloCommMsg msg{speaker, title, body, std::max(duration, 2.8f), 0.0f, urgent};
     if (urgent) {
+        // Don't cut off an urgent transmission that just appeared (< 2.0s); queue right after it!
+        if (activeCommValid_ && activeComm_.urgent && activeComm_.age < 2.0f) {
+            if (queue_.size() >= 4) queue_.pop_back();
+            queue_.push_front(std::move(msg));
+            return;
+        }
         activeComm_ = std::move(msg);
         activeCommValid_ = true;
         newCommTriggered_ = true;

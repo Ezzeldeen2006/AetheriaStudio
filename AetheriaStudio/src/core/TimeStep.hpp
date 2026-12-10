@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 namespace primordia {
@@ -11,10 +12,17 @@ public:
     static constexpr double kMaxFrameDt = 0.1;
 
     void BeginFrame(double rawDt) noexcept {
+        if (!std::isfinite(rawDt)) rawDt = 0.0;
         lastRawDt_ = rawDt;
         double clamped = std::clamp(rawDt, 0.0, kMaxFrameDt);
         if (!paused_) {
             accumulator_ += clamped * static_cast<double>(timeScale_);
+        }
+    }
+
+    void ClampAccumulator(double maxAcc = kFixedDt * 2.0) noexcept {
+        if (accumulator_ > maxAcc) {
+            accumulator_ = maxAcc;
         }
     }
 

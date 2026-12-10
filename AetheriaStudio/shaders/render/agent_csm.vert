@@ -27,6 +27,10 @@ mat3 RotY(float a) {
 
 void main() {
     uint agentIdx = uEntityFlags.z + uint(gl_InstanceID);
+    if (agentIdx >= uAgents.length()) {
+        gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
+        return;
+    }
     AnimAgent ag = uAgents[agentIdx];
     int animState = int(ag.scaleAnim.z + 0.5);
 
@@ -37,6 +41,11 @@ void main() {
         float wH = texture(uWaterH, simUv).r;
         bool frozenWalk = (uFluidTsunamiWave.y > 0.10) && (wH > 0.04);
         basePos.y = frozenWalk ? (gY + wH + 0.04) : max(gY, uFluidGrid.w - 0.15);
+    } else if (animState == 4) {
+        vec2 simUv = clamp((basePos.xz + vec2(uFluidGrid.y * 0.5)) / max(uFluidGrid.y, 1.0), vec2(0.002), vec2(0.998));
+        float gY = texture(uBedrockH, simUv).r + texture(uSandH, simUv).r;
+        float wH = texture(uWaterH, simUv).r;
+        basePos.y = max(gY + wH, uFluidGrid.w) + 0.12;
     }
     vec3 worldPos = basePos + RotY(ag.posYaw.w) * (aPosition * ag.scaleAnim.x);
     int cIdx = clamp(int(uPostParams.w + 0.5), 0, CSM_CASCADE_COUNT - 1);

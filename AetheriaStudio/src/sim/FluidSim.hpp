@@ -85,6 +85,7 @@ public:
     bool HasSpringShrine() const noexcept { return hasSpringShrine_; }
 
     const FluidMetrics& Metrics() const noexcept { return metrics_; }
+    bool HasValidReadback() const noexcept { return hasValidReadback_; }
     const rhi::SimProbesGPU& LatestProbes() const noexcept { return latestProbes_; }
     int TsunamiPhase() const noexcept { return tsunamiPhase_; } // 0=off, 1=drawback, 2=surge
     float TsunamiProgress() const noexcept { return tsunamiProgress_; }
@@ -146,6 +147,7 @@ private:
     std::array<const rhi::SimProbesGPU*, 2> probeReadbackPtr_{nullptr, nullptr};
     std::array<GLsync, 2> readbackFence_{nullptr, nullptr};
     int readbackWriteIdx_ = 0;
+    bool hasValidReadback_ = false;
 
     // Queued one-shot drops, Breath brush command, Totem Powers, & 3-stage Soliton Tsunami state machine
     rhi::BrushUBO pendingBrush_{};

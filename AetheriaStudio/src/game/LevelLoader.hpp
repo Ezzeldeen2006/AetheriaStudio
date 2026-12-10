@@ -24,7 +24,9 @@ struct DisasterEvent {
     int edge = 3;               // tsunami edge: 0=west, 1=east, 2=north, 3=south
     float targetX = 12.0f;      // optional wildfire ignition X
     float targetZ = 18.0f;      // optional wildfire ignition Z
+    int targetVillageIdx = -1;  // optional explicit village index (0..2) for archetype-safe wildfires
     std::string label;
+    bool telegraphed = false;
     bool triggered = false;
 };
 

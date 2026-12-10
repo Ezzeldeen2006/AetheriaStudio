@@ -16,10 +16,11 @@ public:
     void SetScoutMinPitch(float minPitchDeg) noexcept { scoutMinPitchDeg_ = minPitchDeg; ClampAngles(); }
     bool IsScoutMode() const noexcept { return scoutMode_; }
     void SetTargetY(float y) noexcept { target_.y = y; }
-    void SetLookTarget(const glm::vec3& target, float distance, float yawDeg, float pitchDeg) noexcept;
+    void SetLookTarget(const glm::vec3& target, float distance, float yawDeg, float pitchDeg, bool resetTrauma = true) noexcept;
+    void SetCinematicLook(const glm::vec3& target, float distance, float yawDeg, float pitchDeg, float dt) noexcept;
     void SetPositionAndAngles(const glm::vec3& position, float yawDeg, float pitchDeg) noexcept;
 
-    void Pan(float rightDelta, float forwardDelta) noexcept;
+    void Pan(float rightDelta, float forwardDelta, float dt = 1.0f / 60.0f) noexcept;
     void Orbit(float yawDeltaDeg, float pitchDeltaDeg) noexcept;
     void Zoom(float scrollDelta) noexcept;
 

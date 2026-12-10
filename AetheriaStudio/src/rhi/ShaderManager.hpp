@@ -20,6 +20,7 @@ public:
 
     void SetShaderRoot(std::filesystem::path shaderRoot) { shaderRoot_ = std::move(shaderRoot); }
     const std::filesystem::path& ShaderRoot() const noexcept { return shaderRoot_; }
+    void Shutdown() { programs_.clear(); }
 
     // Register and build a graphics or compute program. Returns true on initial success.
     bool RegisterGraphics(const std::string& name, const std::string& vertRelPath, const std::string& fragRelPath);

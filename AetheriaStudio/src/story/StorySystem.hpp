@@ -18,8 +18,14 @@ enum class Speaker : uint8_t {
     Pathfinder = 4  // Amber — Human Colony Pathfinder Lead
 };
 
+enum class CutsceneStage : uint8_t {
+    SurfaceVeridia = 0, // Live SceneRenderer 3D volcanic island & KAI-0
+    OrbitalFoundry = 1  // Live HelioclastRenderer 3D Planet Veridia, Prism Foundry & Eclipse Sovereign
+};
+
 struct CutsceneSlide {
-    int panelIndex = 0; // 0..5 -> panel_01..06.png
+    CutsceneStage stage = CutsceneStage::SurfaceVeridia;
+    int shotId = 0;
     Speaker speaker = Speaker::Archive;
     std::string speakerTag;
     std::string headline;

@@ -5,15 +5,19 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
 
 namespace primordia::game {
 
-void GameDirector::Initialize(bool startInMenu) {
+void GameDirector::Initialize(bool startInMenu, bool persistProgress) {
+    persistProgress_ = persistProgress;
     levels_ = LevelLoader::LoadAllLevels();
     bestStars_.assign(levels_.size(), 0);
-    LoadProgress();
+    if (persistProgress_) {
+        LoadProgress();
+    }
     activeLevelIdx_ = 0;
     activeLevel_ = levels_.front();
     mode_ = startInMenu ? GameMode::MainMenu : GameMode::Playing;
@@ -21,29 +25,54 @@ void GameDirector::Initialize(bool startInMenu) {
 }
 
 void GameDirector::SaveProgress() const {
+    if (!persistProgress_) return;
     try {
         nlohmann::json j;
+        j["schema_version"] = 1;
         for (size_t i = 0; i < levels_.size() && i < bestStars_.size(); ++i) {
             j["stars"][levels_[i].id] = bestStars_[i];
         }
-        std::ofstream ofs("save_progress.json", std::ios::out | std::ios::trunc);
-        if (ofs.is_open()) {
+        std::error_code ec;
+        std::filesystem::create_directories("data", ec);
+        const std::filesystem::path tmpPath = "data/save_progress.json.tmp";
+        const std::filesystem::path dstPath = "data/save_progress.json";
+        {
+            std::ofstream ofs(tmpPath, std::ios::out | std::ios::trunc);
+            if (!ofs.is_open()) return;
             ofs << j.dump(2);
+        }
+        std::filesystem::rename(tmpPath, dstPath, ec);
+        if (ec) {
+            std::filesystem::copy_file(tmpPath, dstPath, std::filesystem::copy_options::overwrite_existing, ec);
+            std::filesystem::remove(tmpPath, ec);
+        }
+        // Keep legacy root copy synced if one exists
+        if (std::filesystem::exists("save_progress.json", ec)) {
+            std::ofstream leg("save_progress.json", std::ios::out | std::ios::trunc);
+            if (leg.is_open()) leg << j.dump(2);
         }
     } catch (...) {}
 }
 
 void GameDirector::LoadProgress() {
-    std::ifstream ifs("save_progress.json");
+    std::error_code ec;
+    const char* path = std::filesystem::exists("data/save_progress.json", ec)
+        ? "data/save_progress.json"
+        : "save_progress.json";
+    std::ifstream ifs(path);
     if (!ifs.is_open()) return;
     try {
         nlohmann::json j = nlohmann::json::parse(ifs);
         if (j.contains("stars") && j["stars"].is_object()) {
             for (size_t i = 0; i < levels_.size() && i < bestStars_.size(); ++i) {
-                bestStars_[i] = std::clamp(j["stars"].value(levels_[i].id, 0), 0, 3);
+                if (j["stars"].contains(levels_[i].id) && j["stars"][levels_[i].id].is_number_integer()) {
+                    bestStars_[i] = std::clamp(j["stars"][levels_[i].id].get<int>(), 0, 3);
+                }
             }
         }
-    } catch (...) {}
+    } catch (const std::exception& ex) {
+        Logger::Instance().Warn(std::string("GameDirector::LoadProgress fallback: ") + ex.what());
+    }
 }
 
 void GameDirector::StartLevel(const std::string& levelId, RenderConfig& renderCfg) {
@@ -62,6 +91,7 @@ void GameDirector::StartLevelByIndex(size_t idx, RenderConfig& renderCfg) {
     activeLevelIdx_ = std::min(idx, levels_.size() - 1);
     activeLevel_ = levels_[activeLevelIdx_];
     for (auto& d : activeLevel_.disasters) {
+        d.telegraphed = false;
         d.triggered = false;
     }
 
@@ -75,10 +105,12 @@ void GameDirector::StartLevelByIndex(size_t idx, RenderConfig& renderCfg) {
         activeLevel_.powers.meteor
     };
     queuedPowers_.clear();
+    safePathXZ_.clear();
     eruptionTimer_ = 0.0f;
     activeEruptionRate_ = 0.0f;
     rainTimer_ = 0.0f;
     totemBonusAwarded_ = false;
+    initialLinkChecked_ = false;
     engineeringFeats_ = 0;
     baselineObsidianCells_ = 0;
     baselineObsidianCaptured_ = false;
@@ -105,7 +137,9 @@ void GameDirector::StartLevelByIndex(size_t idx, RenderConfig& renderCfg) {
     bannerTimer_ = 5.5f;
     PushWhisper(activeLevel_.name + " - " + activeLevel_.subtitle, 0, 5.0f);
     if (!activeLevel_.tip.empty()) {
-        SetKai(activeLevel_.tip, 1);
+        kaiMessage_ = activeLevel_.tip;
+        kaiMood_ = 1;
+        ++kaiRevision_;
     }
     mode_ = GameMode::Playing;
 }
@@ -125,10 +159,12 @@ void GameDirector::StartSandbox(sim::IslandArchetype archetype, uint64_t seed, R
     obj_.durationSec = 9999.0f;
     powerCharges_ = {99, 99, 99, 99, 99};
     queuedPowers_.clear();
+    safePathXZ_.clear();
     eruptionTimer_ = 0.0f;
     activeEruptionRate_ = 0.0f;
     rainTimer_ = 0.0f;
     totemBonusAwarded_ = false;
+    initialLinkChecked_ = false;
     engineeringFeats_ = 0;
     baselineObsidianCells_ = 0;
     baselineObsidianCaptured_ = false;
@@ -152,7 +188,9 @@ void GameDirector::StartSandbox(sim::IslandArchetype archetype, uint64_t seed, R
     renderCfg.closedBasinMode = false;
 
     bannerMsg_ = "CREATIVE SANDBOX: " + std::string(sim::ArchetypeName(archetype)) + " - Unlimited Geo-Core Tech!";
-    SetKai("Sandbox Online! Test 'AI Generate Island' or press [B] for Colony AI Telemetry & [F2] for Scout POV!", 0);
+    kaiMessage_ = "Sandbox Online! Test 'AI Generate Island' or press [B] for Colony AI Telemetry & [F2] for Scout POV!";
+    kaiMood_ = 0;
+    ++kaiRevision_;
     bannerTimer_ = 4.5f;
     mode_ = GameMode::Playing;
 }
@@ -163,11 +201,23 @@ void GameDirector::OnIslandRebuilt(const sim::IslandHeightfield& hf, RenderConfi
     villageHps_.assign(vCount, 100.0f);
     villageSafes_.assign(vCount, true);
     bridgeFeatAwarded_.assign(villagers_.Totems().size(), false);
+    safePathXZ_.clear();
+    queuedPowers_.clear();
+    eruptionTimer_ = 0.0f;
+    activeEruptionRate_ = 0.0f;
+    rainTimer_ = 0.0f;
+    totemBonusAwarded_ = false;
+    initialLinkChecked_ = false;
+    engineeringFeats_ = 0;
     baselineObsidianCells_ = 0;
     baselineObsidianCaptured_ = false;
     lastObsidianMilestone_ = 0;
     devotion_ = sandboxMode_ ? 100.0f : 35.0f;
+    kaiAlertCooldown_ = 0.0f;
     callouts_.clear();
+    renderCfg.eruptionRate = 0.0f;
+    renderCfg.rainRate = 0.0f;
+    renderCfg.stillWaterTimer = 0.0f;
     renderCfg.springEnabled = hf.stats.hasSpringShrine;
     if (hf.stats.hasSpringShrine) {
         renderCfg.springRate = (hf.params.archetype == sim::IslandArchetype::CanyonWaterfalls) ? 13.5f : 9.5f;
@@ -265,6 +315,10 @@ void GameDirector::PushWhisper(const std::string& text, int kind, float life) {
 
 bool GameDirector::TriggerTribalZealBlessing(const sim::IslandHeightfield& hf) {
     if (mode_ != GameMode::Playing) return false;
+    if (villagers_.ZealTimer() > 7.5f) {
+        PushWhisper("Colony Overdrive is already active!", 3, 2.5f);
+        return false;
+    }
     if (!sandboxMode_ && devotion_ < 40.0f) return false;
     if (!sandboxMode_) devotion_ = std::max(0.0f, devotion_ - 40.0f);
 
@@ -313,7 +367,8 @@ DirectorTickOutput GameDirector::StepTick(
     const rhi::SimProbesGPU& probes,
     uint32_t vegCells,
     bool allowWinLose,
-    uint32_t obsidianCells) {
+    uint32_t obsidianCells,
+    bool metricsValid) {
     DirectorTickOutput out;
 
     if (mode_ == GameMode::Paused) {
@@ -390,10 +445,23 @@ DirectorTickOutput GameDirector::StepTick(
         renderCfg.stillWaterTimer = std::max(0.0f, renderCfg.stillWaterTimer - dt);
     }
 
+    // Telegraph upcoming A.E.G.I.S. strikes 6.0s BEFORE impact (breathing room + clean voice telegraph!)
+    for (auto& d : activeLevel_.disasters) {
+        if (!d.telegraphed && !d.triggered && obj_.elapsedSec >= std::max(0.5f, d.timeSec - 6.0f)) {
+            d.telegraphed = true;
+            if (d.kind != DisasterKind::Rain) {
+                out.disasterTelegraphKind = static_cast<int>(d.kind);
+                out.disasterTelegraphEdge = d.edge;
+                out.disasterTelegraphLabel = d.label;
+            }
+        }
+    }
+
     // Fire scheduled disasters
     for (auto& d : activeLevel_.disasters) {
         if (!d.triggered && obj_.elapsedSec >= d.timeSec) {
             d.triggered = true;
+            d.telegraphed = true;
             out.disasterTriggeredKind = static_cast<int>(d.kind);
             out.disasterTriggeredLabel = d.label;
             bannerMsg_ = "A.E.G.I.S. STRIKE: " + d.label + "!";
@@ -413,12 +481,31 @@ DirectorTickOutput GameDirector::StepTick(
                 out.impactTrauma = true;
                 PushWhisper("The sea recedes! Cast [4] Cryo-Lock or raise an [3] Uplift seawall!", 2, 6.0f);
             } else if (d.kind == DisasterKind::Wildfire) {
-                float wx = (std::abs(d.targetX) < 0.01f && std::abs(d.targetZ) < 0.01f) ? hf.stats.villageSpot.x : d.targetX;
-                float wz = (std::abs(d.targetX) < 0.01f && std::abs(d.targetZ) < 0.01f) ? hf.stats.villageSpot.z : d.targetZ;
-                // Snap stale/ocean wildfire coordinates onto dry village grove terrain so wildfires always ignite properly
-                if (hf.SampleHeight(wx, wz) <= hf.params.seaLevel + 0.8f) {
+                float wx = d.targetX;
+                float wz = d.targetZ;
+                if (d.targetVillageIdx >= 0 && d.targetVillageIdx < static_cast<int>(hf.stats.villages.size())) {
+                    const auto& tv = hf.stats.villages[static_cast<size_t>(d.targetVillageIdx)];
+                    wx = tv.center.x;
+                    wz = tv.center.z;
+                } else if (std::abs(wx) < 0.01f && std::abs(wz) < 0.01f) {
                     wx = hf.stats.villageSpot.x;
                     wz = hf.stats.villageSpot.z;
+                }
+                // Snap stale/ocean wildfire coordinates onto nearest dry village grove terrain so wildfires always ignite cleanly
+                if (hf.SampleHeight(wx, wz) <= hf.params.seaLevel + 0.8f) {
+                    size_t bestVi = 0;
+                    float bestD = 1e9f;
+                    for (size_t vi = 0; vi < hf.stats.villages.size(); ++vi) {
+                        float dd = glm::length(glm::vec2(hf.stats.villages[vi].center.x - wx, hf.stats.villages[vi].center.z - wz));
+                        if (dd < bestD) { bestD = dd; bestVi = vi; }
+                    }
+                    if (!hf.stats.villages.empty()) {
+                        wx = hf.stats.villages[bestVi].center.x;
+                        wz = hf.stats.villages[bestVi].center.z;
+                    } else {
+                        wx = hf.stats.villageSpot.x;
+                        wz = hf.stats.villageSpot.z;
+                    }
                 }
                 out.powers.push_back(PendingPowerDispatch{7, wx, wz, std::max(d.strength, 14.0f)});
                 PushWhisper("Wildfire igniting near the palms! Quench with [2] Rain or Water!", 1, 5.5f);
@@ -439,7 +526,7 @@ DirectorTickOutput GameDirector::StepTick(
     obj_.activeHazard = "Safe";
     for (size_t vi = 0; vi < vCount; ++vi) {
         if (villageHps_[vi] <= 0.01f) {
-            villageSafes_[vi] = true;
+            villageSafes_[vi] = false;
             continue;
         }
         const glm::vec4 vh = probes.villageHazards[vi];
@@ -493,7 +580,9 @@ DirectorTickOutput GameDirector::StepTick(
         }
     }
     for (size_t i = 0; i < villagers_.Totems().size() && i < prevBlocked.size(); ++i) {
-        if (renderCfg.stillWaterTimer <= 0.01f && prevBlocked[i] && villagers_.Totems()[i].pathLinked && !bridgeFeatAwarded_[i] && !sandboxMode_) {
+        if (metricsValid && obj_.elapsedSec >= 1.5f
+            && renderCfg.stillWaterTimer <= 0.01f && prevBlocked[i]
+            && villagers_.Totems()[i].pathLinked && !bridgeFeatAwarded_[i] && !sandboxMode_) {
             bridgeFeatAwarded_[i] = true;
             ++engineeringFeats_;
             devotion_ = std::min(100.0f, devotion_ + 20.0f);
@@ -504,12 +593,12 @@ DirectorTickOutput GameDirector::StepTick(
             PushWhisper("Safe causeway forged! Pathfinders advancing to " + villagers_.Totems()[i].name + ".", 0, 5.0f);
         }
     }
-    if (!baselineObsidianCaptured_) {
+    if (metricsValid && obj_.elapsedSec >= 2.0f && !baselineObsidianCaptured_) {
         baselineObsidianCells_ = obsidianCells;
         lastObsidianMilestone_ = obsidianCells;
         baselineObsidianCaptured_ = true;
     }
-    if (!sandboxMode_ && baselineObsidianCaptured_ && obsidianCells >= lastObsidianMilestone_ + 280u) {
+    if (!sandboxMode_ && metricsValid && baselineObsidianCaptured_ && obsidianCells >= lastObsidianMilestone_ + 280u) {
         lastObsidianMilestone_ += 280u;
         ++engineeringFeats_;
         ++powerCharges_[0];
@@ -575,12 +664,20 @@ DirectorTickOutput GameDirector::StepTick(
         }
     }
 
-    if (obj_.totemLinked && !totemBonusAwarded_ && renderCfg.stillWaterTimer <= 0.01f) {
+    if (!initialLinkChecked_ && metricsValid) {
+        initialLinkChecked_ = true;
+        if (obj_.totemLinked) {
+            // Relay already started linked on dry land: don't trigger a spurious frame-1 banner/free-charge burst!
+            totemBonusAwarded_ = true;
+        }
+    }
+    if (obj_.totemLinked && !totemBonusAwarded_ && initialLinkChecked_ && renderCfg.stillWaterTimer <= 0.01f) {
         totemBonusAwarded_ = true;
         ++powerCharges_[0];
         ++powerCharges_[1];
         bannerMsg_ = "PATHFINDERS DISPATCHED! Safe route linked to Terra-Relay!";
         bannerTimer_ = 4.2f;
+        PushWhisper("Safe route linked to Terra-Relay! +1 Petrify & +1 Rainstorm.", 3, 4.5f);
     }
 
     // Advance 5-step Guided Awakening on L01 (when interactive — disasters stay PAUSED during Steps 0..2 so new players build a wall first!)
@@ -597,8 +694,9 @@ DirectorTickOutput GameDirector::StepTick(
         } else if (tutorial_.guidedStep == 2 && tutorial_.castPower) {
             tutorial_.guidedStep = 3;
             tutorial_.castPower = false; // Reset so Step 3 waits for an eruption-phase power cast
-            bannerMsg_ = "DEFENSES READY! A.E.G.I.S. magma strike starting in 12s — use [1] Petrify on lava!";
+            bannerMsg_ = "DEFENSES READY! A.E.G.I.S. magma strike starting in 12s - use [1] Petrify on lava!";
             bannerTimer_ = 5.0f;
+            PushWhisper("Defenses ready! A.E.G.I.S. magma strike inbound in 12s - prepare [1] Petrify!", 1, 5.2f);
         } else if (tutorial_.guidedStep == 3 && ((obj_.elapsedSec >= 14.0f && tutorial_.castPower) || obj_.elapsedSec >= 34.0f)) {
             tutorial_.guidedStep = 4;
         } else if (tutorial_.guidedStep == 4 && (renderCfg.stillWaterTimer > 0.1f || obj_.elapsedSec >= 55.0f)) {

@@ -12,7 +12,7 @@ void Camera::SetViewport(int width, int height) noexcept {
     }
 }
 
-void Camera::SetLookTarget(const glm::vec3& target, float distance, float yawDeg, float pitchDeg) noexcept {
+void Camera::SetLookTarget(const glm::vec3& target, float distance, float yawDeg, float pitchDeg, bool resetTrauma) noexcept {
     target_ = target;
     target_.x = std::clamp(target_.x, -maxPanRadius_, maxPanRadius_);
     target_.z = std::clamp(target_.z, -maxPanRadius_, maxPanRadius_);
@@ -24,31 +24,51 @@ void Camera::SetLookTarget(const glm::vec3& target, float distance, float yawDeg
     panVel_ = glm::vec2(0.0f);
     zoomVel_ = 0.0f;
     flying_ = false;
-    trauma_ = 0.0f;
+    if (resetTrauma) trauma_ = 0.0f;
     ClampAngles();
+}
+
+void Camera::SetCinematicLook(const glm::vec3& target, float distance, float yawDeg, float pitchDeg, float dt) noexcept {
+    dt = std::clamp(dt, 0.0f, 0.05f);
+    shakeTime_ += dt;
+    if (trauma_ > 0.0f) {
+        trauma_ = std::max(0.0f, trauma_ - dt * 1.15f);
+    }
+    target_ = target;
+    distance_ = std::clamp(distance, 4.0f, 760.0f);
+    yawDeg_ = std::isfinite(yawDeg) ? std::remainder(yawDeg, 360.0f) : 0.0f;
+    pitchDeg_ = std::isfinite(pitchDeg) ? std::clamp(pitchDeg, -22.0f, 84.0f) : 20.0f;
+    panVel_ = glm::vec2(0.0f);
+    zoomVel_ = 0.0f;
+    flying_ = false;
 }
 
 void Camera::SetPositionAndAngles(const glm::vec3& position, float yawDeg, float pitchDeg) noexcept {
     yawDeg_ = yawDeg;
     pitchDeg_ = pitchDeg;
+    panVel_ = glm::vec2(0.0f);
+    zoomVel_ = 0.0f;
     flying_ = false;
     trauma_ = 0.0f;
     ClampAngles();
     glm::vec3 fwd = Forward();
     target_ = position + fwd * distance_;
+    target_.x = std::clamp(target_.x, -maxPanRadius_, maxPanRadius_);
+    target_.z = std::clamp(target_.z, -maxPanRadius_, maxPanRadius_);
 }
 
 void Camera::ClampAngles() noexcept {
+    if (!std::isfinite(pitchDeg_)) pitchDeg_ = 24.0f;
+    if (!std::isfinite(yawDeg_)) yawDeg_ = 0.0f;
     float minPitch = scoutMode_ ? scoutMinPitchDeg_ : 10.0f;
     pitchDeg_ = std::clamp(pitchDeg_, minPitch, 82.0f);
     if (scoutMode_ && !flying_) {
         distance_ = std::clamp(distance_, 4.0f, 36.0f);
     }
-    while (yawDeg_ > 180.0f) yawDeg_ -= 360.0f;
-    while (yawDeg_ < -180.0f) yawDeg_ += 360.0f;
+    yawDeg_ = std::remainder(yawDeg_, 360.0f);
 }
 
-void Camera::Pan(float rightDelta, float forwardDelta) noexcept {
+void Camera::Pan(float rightDelta, float forwardDelta, float dt) noexcept {
     flying_ = false;
     glm::vec3 flatForward = Forward();
     flatForward.y = 0.0f;
@@ -64,8 +84,10 @@ void Camera::Pan(float rightDelta, float forwardDelta) noexcept {
     target_ += move;
     target_.x = std::clamp(target_.x, -maxPanRadius_, maxPanRadius_);
     target_.z = std::clamp(target_.z, -maxPanRadius_, maxPanRadius_);
-    // Frame-rate independent smooth glide tail
-    panVel_ = glm::clamp(glm::vec2(move.x, move.z) * 18.0f, glm::vec2(-180.0f), glm::vec2(180.0f));
+    // Frame-rate independent smooth glide tail (normalize by dt so 60Hz and 240Hz feel identical!)
+    const float safeDt = std::clamp(dt, 1.0f / 240.0f, 0.1f);
+    const glm::vec2 instVel(move.x / safeDt, move.z / safeDt);
+    panVel_ = glm::clamp(instVel * 0.30f, glm::vec2(-180.0f), glm::vec2(180.0f));
 }
 
 void Camera::Orbit(float yawDeltaDeg, float pitchDeltaDeg) noexcept {
@@ -131,9 +153,7 @@ void Camera::Update(float dt) noexcept {
         float ease = 1.0f - std::pow(1.0f - t, 3.0f);
         target_   = glm::mix(flyStartTarget_, flyGoalTarget_, ease);
         distance_ = flyStartDist_ + (flyGoalDist_ - flyStartDist_) * ease;
-        float dyaw = flyGoalYaw_ - flyStartYaw_;
-        while (dyaw > 180.0f) dyaw -= 360.0f;
-        while (dyaw < -180.0f) dyaw += 360.0f;
+        float dyaw = std::isfinite(flyGoalYaw_ - flyStartYaw_) ? std::remainder(flyGoalYaw_ - flyStartYaw_, 360.0f) : 0.0f;
         yawDeg_   = flyStartYaw_ + dyaw * ease;
         pitchDeg_ = flyStartPitch_ + (flyGoalPitch_ - flyStartPitch_) * ease;
         ClampAngles();

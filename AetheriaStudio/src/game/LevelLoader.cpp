@@ -51,9 +51,10 @@ bool LevelLoader::LoadLevelFromFile(const std::filesystem::path& path, LevelSpec
                 ev.timeSec     = dj.value("time_sec", 10.0f);
                 ev.strength    = dj.value("strength", 7.0f);
                 ev.durationSec = dj.value("duration_sec", 15.0f);
-                ev.targetX     = dj.value("x", 16.0f);
-                ev.targetZ     = dj.value("z", 16.0f);
-                ev.label       = dj.value("label", "");
+                ev.targetX          = dj.value("x", 16.0f);
+                ev.targetZ          = dj.value("z", 16.0f);
+                ev.targetVillageIdx = dj.value("village_index", -1);
+                ev.label            = dj.value("label", "");
 
                 std::string k = dj.value("kind", "eruption");
                 if (k == "tsunami")       ev.kind = DisasterKind::Tsunami;
@@ -108,8 +109,8 @@ std::vector<LevelSpec> LevelLoader::LoadAllLevels() {
     }
     if (levels.empty()) {
         LevelSpec fallback;
-        fallback.disasters.push_back({10.0f, DisasterKind::Eruption, 7.5f, 16.0f, 3, 0.0f, 0.0f, "Volcanic Eruption", false});
-        fallback.disasters.push_back({34.0f, DisasterKind::Tsunami, 8.5f, 10.0f, 3, 0.0f, 0.0f, "Southern Tsunami", false});
+        fallback.disasters.push_back({10.0f, DisasterKind::Eruption, 7.5f, 16.0f, 3, 0.0f, 0.0f, -1, "Volcanic Eruption", false, false});
+        fallback.disasters.push_back({34.0f, DisasterKind::Tsunami, 8.5f, 10.0f, 3, 0.0f, 0.0f, -1, "Southern Tsunami", false, false});
         levels.push_back(fallback);
     }
     return levels;

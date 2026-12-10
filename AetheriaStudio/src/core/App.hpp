@@ -39,7 +39,10 @@ public:
     int Run(const harness::CliOptions& cli);
 
 private:
+    void ShutdownAll();
+    void ApplyOverrideKeyValue(const std::string& k, const std::string& v);
     void ApplyCliOverrides(const harness::CliOptions& cli);
+    void ClearInteractiveDragState() noexcept;
     void LoadLevelAndRebuild(const std::string& levelId, bool useCliSeed = false, uint64_t overrideSeed = 42);
     void StartSandboxAndRebuild(sim::IslandArchetype archetype, uint64_t seed);
     void StartAIIslandAndRebuild(sim::IslandAIStyle style);
@@ -51,10 +54,17 @@ private:
     void ToggleTacticalMapView();
     void ToggleScoutPov();
     void TriggerVisorAwakening(const char* theaterLabel, bool isHeadless);
-    void StartPrimordiaIntroCinematic(bool isHeadless, bool forceDemo = false);
+    void StartPrimordiaIntroCinematic(bool isHeadless, bool forceDemo = false, bool briskPostPrologue = false);
     void StartHelioBossCinematic(const glm::vec2& bossPosXZ, bool isHeadless, bool forceDemo = false);
     void EndInGameCinematic(bool restoreCamera = true);
     void StepInGameCinematic(float dt);
+    void BeginStoryCutscene(int cutsceneId, int postAction = 0, bool isArchiveReplay = false);
+    void PrepareLiveCutsceneShot(int shotId, story::CutsceneStage stage);
+    void RenderLiveStoryCutscene(float cdt, int fbW, int fbH, bool isHeadless, story::CutsceneActions& outAct);
+    void FinishStoryCutscene(const story::CutsceneActions& cutAct, bool isHeadless);
+    story::CutsceneAudioState BuildCutsceneAudioState() const noexcept;
+    void LaunchPrimordiaSector(const std::string& levelId, bool isHeadless, bool briskPostPrologue = false);
+    void LaunchHelioclastSession(int arena, bool sandbox, bool bossShowcase, bool aiArena, bool isHeadless, bool playOrbitalIntroIfUnseen = true);
     void ApplyPrimordiaStoryPerks(bool isHeadless);
     void ApplyHelioclastStoryPerks(bool isHeadless);
     void StepCinematicAtmosphere(float dt, bool isHeadless);
@@ -63,6 +73,7 @@ private:
     void ProcessHelioclastInput(double dt, bool allowViewportControl);
     bool ComputeHelioMouseRay(double mx, double my, glm::vec3& outRo, glm::vec3& outRd) const;
     bool RaycastHelioDeck(double mx, double my, glm::vec2& outXZ) const;
+    bool RaycastHelioPlaneY(double mx, double my, float planeY, glm::vec2& outXZ) const;
     void ExecuteScriptCommands(const std::vector<harness::ScriptCommand>& cmds, const harness::CliOptions& cli, std::vector<std::string>& outShots);
     static DebugViewMode ParseDebugView(const std::string& name);
 
@@ -82,11 +93,14 @@ private:
 
     Camera camera_;
     Camera helioCamera_;
+    Camera cutsceneCamera_;
     RenderConfig renderConfig_;
     TimeStep timeStep_;
 
     ActiveExperience activeExp_ = ActiveExperience::Primordia;
     helioclast::HelioclastSim helioSim_;
+    helioclast::HelioclastSim cutsceneHelioSim_;
+    helioclast::HelioclastSim hubPreviewHelioSim_;
     helioclast::HelioclastRenderer helioRenderer_;
     helioclast::HelioclastHUD helioHud_;
     hub::ArcadeHub arcadeHub_;
@@ -113,11 +127,16 @@ private:
         int activeBeat = 0;
         float beatElapsed = 0.0f;
         bool startedPlayback = false;
+        bool beatLeadFxFired = false;
+        bool beatVoiceStarted = false;
+        bool beatVoiceSawActive = false;
+        float beatPostVoiceHold = 0.0f;
         std::vector<CineBeat> beats;
         glm::vec3 returnTarget{0.0f};
         float returnDist = 124.0f;
         float returnYaw = 28.0f;
         float returnPitch = 44.0f;
+        glm::vec3 kaiHeroPos{0.0f, 34.0f, 0.0f};
         story::Speaker speaker = story::Speaker::KAI0;
         std::string speakerTag;
         std::string subtitle;
@@ -128,6 +147,12 @@ private:
     int cliCineDemo_ = 0; // 0=off, 1=Primordia 3D flyover demo, 2=Helioclast 3D boss demo
     int lastVoicedCutsceneId_ = -1;
     int lastVoicedSlideIdx_ = -1;
+    int cutscenePreparedShotId_ = -1;
+    RenderConfig cutsceneSavedCfg_{};
+    bool cutsceneSavedCfgValid_ = false;
+    bool helioSessionDirty_ = false;
+    float aegisVoiceCooldown_ = 0.0f;
+    bool aegisFirstStrikeVoiced_ = false;
     InGameCinematic inGameCine_{};
     bool visorActive_ = false;
     float visorTimer_ = 0.0f;
@@ -141,7 +166,7 @@ private:
     float savedCamDist_ = 165.0f;
     float savedCamYaw_ = 22.0f;
     float savedCamPitch_ = 24.0f;
-    int pendingPostCutsceneAction_ = 0; // 0=none, 1=Primordia L01, 2=Helioclast Arena 0
+    int pendingPostCutsceneAction_ = 0; // 0=none, 1=Prim L01, 2=Act II Chain(Cut2->Helio), 3=Helio Deploy, 4=Helio Boss Flyover, 5=Prim L06 Intro
     bool hangPreviewWasPrim_ = false;
     uint64_t seqFrameCounter_ = 0;
     float scriptOrbitYaw_ = 0.0f;
@@ -165,6 +190,7 @@ private:
     bool helioPendingFlare_ = false;
     bool helioPendingNova_ = false;
     bool helioPendingOrbital_ = false;
+    bool helioPendingOrbitalFromHud_ = false;
     bool helioPendingStartWave_ = false;
     bool helioPendingDelete_ = false;
     int helioPendingQuickKey_ = -1; // 0..5 for [1..6] in Helioclast mode

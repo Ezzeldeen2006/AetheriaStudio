@@ -46,10 +46,14 @@ public:
     void TriggerThunder() noexcept;
     void TriggerCommBeep(bool urgent = false) noexcept;
 
-    // Real 48 kHz WAV voiceover narration playback (auto-ducks music cleanly, skipped in --headless)
+    // Real 48 kHz WAV voiceover narration playback (auto-ducks music & SFX cleanly, skipped in --headless)
     bool PlayVoiceWav(const std::string& filename);
+    bool QueueVoiceWav(const std::string& filename);
     void StopVoice() noexcept;
     bool IsVoicePlaying() const noexcept;
+    float VoiceLevel() const noexcept;       // Live smoothed [0..1] amplitude envelope for waveform bars
+    float VoiceProgress() const noexcept;    // [0..1] playback progress of active voice line
+    float VoiceDurationSec() const noexcept; // Total duration (s) of active/last loaded voice line
 
     bool IsRunning() const noexcept { return running_; }
 

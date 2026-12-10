@@ -2,7 +2,7 @@
   "id": "L06",
   "name": "Night of Twin Fires",
   "archetype": "twin",
-  "subtitle": "ACT II TWIST: A.E.G.I.S. focuses the orbital solar lance into Veridia's crust under a storm-lit night sky.",
+  "subtitle": "ACT III: A.E.G.I.S. focuses the orbital solar lance into Veridia's crust under a storm-lit night sky.",
   "tip": "Track Pathfinder flare lines and blazing lava veins in the dark! Quench magma fronts before they overrun the colony hubs.",
   "seed": 666,
   "duration_sec": 90.0,
@@ -20,22 +20,23 @@
   },
   "disasters": [
     {
-      "time_sec": 16.0,
+      "time_sec": 22.0,
       "kind": "eruption",
       "strength": 9.5,
-      "duration_sec": 24.0,
+      "duration_sec": 22.0,
       "label": "Midnight Twin Eruption"
     },
     {
-      "time_sec": 40.0,
+      "time_sec": 46.0,
       "kind": "wildfire",
       "strength": 24.3,
       "x": 51.0,
       "z": 51.0,
+      "village_index": 1,
       "label": "Night Cinder Fire"
     },
     {
-      "time_sec": 66.0,
+      "time_sec": 68.0,
       "kind": "tsunami",
       "strength": 11.5,
       "edge": "south",

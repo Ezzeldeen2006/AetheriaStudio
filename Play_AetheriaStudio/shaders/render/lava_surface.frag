@@ -74,10 +74,32 @@ float SampleTotalH(vec2 uv) {
 void main() {
     vec2 lt = texture(uLavaHT, vSimUv).rg;
     float lavaH = lt.r;
-    if (lavaH < 0.014) discard;
     float tempC = lt.g;
     vec2 vel = texture(uLavaVel, vSimUv).rg;
     float t = uViewportFarTime.w;
+
+    // Evaluate derivatives BEFORE discard so helper lanes in 2x2 quads stay valid!
+    vec3 dpdx = dFdx(vWorldPos);
+    vec3 dpdy = dFdy(vWorldPos);
+    float p0 = fract(t * 0.14);
+    float p1 = fract(t * 0.14 + 0.5);
+    float blend = abs(2.0 * p0 - 1.0);
+    vec2 uv0 = vWorldPos.xz * 0.42 - vel * p0 * 2.2;
+    vec2 uv1 = vWorldPos.xz * 0.42 - vel * p1 * 2.2;
+
+    float vEdge0 = VoronoiEdge(uv0 + vec2(ValueNoise(uv0 * 0.7) * 0.45));
+    float vEdge1 = VoronoiEdge(uv1 + vec2(ValueNoise(uv1 * 0.7) * 0.45));
+    float crustCell = mix(vEdge0, vEdge1, blend);
+
+    float ropy0 = ValueNoise(uv0 * 2.1);
+    float ropy1 = ValueNoise(uv1 * 2.1);
+    float ropy  = mix(ropy0, ropy1, blend);
+
+    float crustRelief = crustCell * 0.65 + ropy * 0.35;
+    float dReliefDx = dFdx(crustRelief);
+    float dReliefDy = dFdy(crustRelief);
+
+    if (lavaH < 0.014) discard;
 
     // Wet-only geometric normal from displaced lava surface (dry gorge walls don't tilt lava normals)
     vec2 texel = 1.0 / vec2(max(uFluidGrid.x, 1.0));
@@ -93,21 +115,6 @@ void main() {
     float hU = (texture(uLavaHT, uvU).r > 0.008) ? SampleTotalH(uvU) : hC;
     vec3 N = SafeNormalize(vec3(-(hR - hL) / (2.0 * cell), 1.0, -(hU - hD) / (2.0 * cell)), vec3(0.0, 1.0, 0.0));
 
-    // Dual-phase flow-map advected cooling crust plates (advects naturally with lava velocity!)
-    float p0 = fract(t * 0.14);
-    float p1 = fract(t * 0.14 + 0.5);
-    float blend = abs(2.0 * p0 - 1.0);
-    vec2 uv0 = vWorldPos.xz * 0.42 - vel * p0 * 2.2;
-    vec2 uv1 = vWorldPos.xz * 0.42 - vel * p1 * 2.2;
-
-    float vEdge0 = VoronoiEdge(uv0 + vec2(ValueNoise(uv0 * 0.7) * 0.45));
-    float vEdge1 = VoronoiEdge(uv1 + vec2(ValueNoise(uv1 * 0.7) * 0.45));
-    float crustCell = mix(vEdge0, vEdge1, blend);
-
-    float ropy0 = ValueNoise(uv0 * 2.1);
-    float ropy1 = ValueNoise(uv1 * 2.1);
-    float ropy  = mix(ropy0, ropy1, blend);
-
     // Preserve dramatic dark fractured basalt crust islands floating over glowing braided molten channels!
     float heatNorm = clamp((tempC - 540.0) / 660.0, 0.0, 1.0);
     float speedBoost = clamp(length(vel) * 0.16, 0.0, 0.28);
@@ -120,13 +127,10 @@ void main() {
     moltenMask = clamp(max(moltenMask, fineCrack * heatNorm * 0.78), 0.0, 1.0);
 
     // Derivative-based crust normal beveling for crisp fractured basalt plates
-    float crustRelief = crustCell * 0.65 + ropy * 0.35;
-    vec3 dpdx = dFdx(vWorldPos);
-    vec3 dpdy = dFdy(vWorldPos);
     vec3 r1 = cross(dpdy, N);
     vec3 r2 = cross(N, dpdx);
     float det = dot(dpdx, r1);
-    vec3 surfGrad = (abs(det) > 1e-6) ? (sign(det) * (dFdx(crustRelief) * r1 + dFdy(crustRelief) * r2) / max(abs(det), 1e-4)) : vec3(0.0);
+    vec3 surfGrad = (abs(det) > 1e-6) ? (sign(det) * (dReliefDx * r1 + dReliefDy * r2) / max(abs(det), 1e-4)) : vec3(0.0);
     float dist = length(vWorldPos - uCameraPosNear.xyz);
     float bumpFade = 1.0 - smoothstep(90.0, 380.0, dist);
     vec3 bumpN = SafeNormalize(N - clamp(surfGrad, vec3(-1.5), vec3(1.5)) * 0.55 * bumpFade, N);

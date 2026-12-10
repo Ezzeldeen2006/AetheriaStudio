@@ -20,36 +20,37 @@
   },
   "disasters": [
     {
-      "time_sec": 16.0,
+      "time_sec": 20.0,
       "kind": "eruption",
       "strength": 10.5,
-      "duration_sec": 24.0,
+      "duration_sec": 20.0,
       "label": "Cataclysm Eruption I"
     },
     {
-      "time_sec": 38.0,
+      "time_sec": 44.0,
       "kind": "tsunami",
       "strength": 13.5,
       "edge": "south",
       "label": "Southern Mega-Tsunami"
     },
     {
-      "time_sec": 60.0,
+      "time_sec": 62.0,
       "kind": "wildfire",
       "strength": 29.7,
       "x": 84.0,
       "z": 39.0,
+      "village_index": 0,
       "label": "Citadel Inferno"
     },
     {
       "time_sec": 76.0,
       "kind": "eruption",
       "strength": 10.5,
-      "duration_sec": 24.0,
+      "duration_sec": 18.0,
       "label": "Cataclysm Eruption II"
     },
     {
-      "time_sec": 94.0,
+      "time_sec": 96.0,
       "kind": "tsunami",
       "strength": 14.0,
       "edge": "west",

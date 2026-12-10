@@ -603,9 +603,14 @@ void HelioclastRenderer::AllocateTargets(int width, int height) {
     ldrColor_.Storage2D(1, GL_RGBA8, width_, height_);
     ldrColor_.Parameteri(GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     ldrColor_.Parameteri(GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    ldrColor_.Parameteri(GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    ldrColor_.Parameteri(GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     ldrFbo_.Create("FBO_Helio_LDR");
     ldrFbo_.AttachTexture(GL_COLOR_ATTACHMENT0, ldrColor_.Id());
     glNamedFramebufferDrawBuffers(ldrFbo_.Id(), 1, db);
+    if (!hdrFbo_.IsComplete() || !ldrFbo_.IsComplete()) {
+        Logger::Instance().Error("HelioclastRenderer FBO incomplete after AllocateTargets");
+    }
 }
 
 void HelioclastRenderer::BuildProceduralMeshes() {
@@ -959,15 +964,19 @@ void HelioclastRenderer::RenderFrame(
             }
         }
 
-        // Solar Emitter Turrets
+        // Solar Emitter Turrets (tinted cleanly by active Hangar Foundry Theme!)
+        const glm::vec3 turretCol = glm::mix(glm::vec3(0.65f, 0.50f, 0.22f), pal.ring1Col, 0.55f);
+        const glm::vec3 turretGlow = glm::mix(glm::vec3(0.95f, 0.70f, 0.24f), pal.ring2Col, 0.50f);
         for (const auto& em : sim.Emitters()) {
             float ang = std::atan2(em.dirXZ.x, em.dirXZ.y);
             glm::mat4 m = glm::translate(glm::mat4(1.0f), glm::vec3(em.posXZ.x, 0.0f, em.posXZ.y));
             m = glm::rotate(m, ang, glm::vec3(0, 1, 0));
-            DrawMesh(emitterTurretMesh_, m, {0.65f, 0.50f, 0.22f}, 0.28f, {0.95f, 0.70f, 0.24f}, 0.88f, 1u);
+            DrawMesh(emitterTurretMesh_, m, turretCol, 0.28f, turretGlow, 0.88f, 1u);
         }
 
-        // Placed Multi-Part, Multi-Material Optical Constructs (1.35x Scale)
+        // Placed Multi-Part, Multi-Material Optical Constructs (1.35x Scale, theme-synced)
+        const glm::vec3 pedBaseCol = glm::mix(glm::vec3(0.14f, 0.16f, 0.22f), pal.deckCol * 2.2f, 0.45f);
+        const glm::vec3 headAccent = glm::mix(glm::vec3(0.72f, 0.56f, 0.24f), pal.ring1Col, 0.48f);
         for (const auto& c : sim.Constructs()) {
             bool sel = (c.id == sim.SelectedConstructId());
             int totalTiers = c.pathTier[0] + c.pathTier[1] + c.pathTier[2];
@@ -975,15 +984,15 @@ void HelioclastRenderer::RenderFrame(
             glm::mat4 base = glm::translate(glm::mat4(1.0f), glm::vec3(c.posXZ.x, 0.0f, c.posXZ.y));
             base = glm::scale(base, glm::vec3(1.32f, 1.25f, 1.32f));
             DrawMesh(pedestalMesh_, base,
-                     {0.14f, 0.16f, 0.22f}, 0.32f,
-                     sel ? glm::vec3(0.95f, 0.78f, 0.25f) : glm::vec3(0.06f, 0.05f, 0.03f), 0.78f, 1u);
+                     pedBaseCol, 0.32f,
+                     sel ? glm::vec3(0.95f, 0.78f, 0.25f) : (pal.ring1Col * 0.14f), 0.78f, 1u);
 
             glm::mat4 head = glm::translate(glm::mat4(1.0f), glm::vec3(c.posXZ.x, 1.06f, c.posXZ.y));
             head = glm::rotate(head, -c.yawRad + kPi * 0.5f, glm::vec3(0, 1, 0));
             head = glm::scale(head, glm::vec3(1.32f));
 
             if (c.kind == ConstructKind::HeliostatMirror) {
-                DrawMesh(mirrorHeadMesh_, head, {0.72f, 0.56f, 0.24f}, 0.22f, {0.22f, 0.16f, 0.06f}, 0.90f, 1u);
+                DrawMesh(mirrorHeadMesh_, head, headAccent, 0.22f, headAccent * 0.28f, 0.90f, 1u);
                 DrawMesh(mirrorGlassMesh_, head, {0.90f, 0.96f, 1.00f}, 0.04f,
                          glm::vec3(0.32f, 0.52f, 0.72f) + c.hitFlash * 0.7f, 0.96f, 3u);
             } else if (c.kind == ConstructKind::DispersionPrism) {
@@ -1296,13 +1305,14 @@ void HelioclastRenderer::RenderFrame(
 
         for (const auto& b : beams) {
             appendBeam({b.startXZ.x, 1.65f, b.startXZ.y}, {b.endXZ.x, 1.65f, b.endXZ.y},
-                       glm::vec4(SpectrumToColor(b.spectrum), b.power), b.width * 0.65f);
+                       glm::vec4(SpectrumToColor(b.spectrum), std::max(b.power, 7.8f)), b.width * 0.65f);
         }
-        // Emit Orbital Strike pillar BEFORE preview beams so it is never truncated!
+        // Emit Orbital Strike pillar BEFORE preview beams so it is never truncated, fading smoothly to 0!
         if (sim.OrbitalStrikeTimer() > 0.01f) {
             glm::vec2 op = sim.OrbitalStrikePosXZ();
-            float pwr = sim.OrbitalStrikeTimer() * 38.0f;
-            appendBeam({op.x, 0.0f, op.y}, {op.x, 75.0f, op.y}, glm::vec4(1.0f, 0.88f, 0.32f, pwr), 3.2f);
+            float fade = std::clamp(sim.OrbitalStrikeTimer() / 0.55f, 0.0f, 1.0f);
+            float pwr = fade * fade * 28.0f;
+            appendBeam({op.x, 0.0f, op.y}, {op.x, 75.0f, op.y}, glm::vec4(1.0f, 0.88f, 0.32f, pwr), 3.2f * (0.4f + 0.6f * fade));
         }
         if (overlay && overlay->showGhost) {
             for (const auto& pb : overlay->previewBeams) {
@@ -1401,6 +1411,7 @@ void HelioclastRenderer::RenderFrame(
         glDrawArrays(GL_TRIANGLES, 0, 3);
     }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDepthMask(GL_TRUE);
     if (profiler) profiler->EndPass();
 }
 

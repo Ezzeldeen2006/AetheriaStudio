@@ -47,16 +47,22 @@ void DrawTxtCentered(ImDrawList* dl, ImFont* font, ImVec2 c, ImU32 col, const ch
     DrawTxt(dl, font, ImVec2(c.x - sz.x * 0.5f, c.y - sz.y * 0.5f), col, text);
 }
 
-bool DrawHubPill(const char* id, ImVec2 pos, ImVec2 sz, const char* lbl, ImU32 acc, bool active, ImFont* font, ImDrawList* dl) {
+bool DrawHubPill(const char* id, ImVec2 pos, ImVec2 sz, const char* lbl, ImU32 acc, bool active, ImFont* font, ImDrawList* dl, bool disabled = false) {
     ImGui::SetCursorScreenPos(pos);
     bool clk = ImGui::InvisibleButton(id, sz);
-    bool hov = ImGui::IsItemHovered();
+    bool hov = !disabled && ImGui::IsItemHovered();
     ImVec2 p1(pos.x + sz.x, pos.y + sz.y);
-    ImU32 bg = active ? IM_COL32(34, 44, 64, 246) : (hov ? IM_COL32(26, 33, 48, 236) : IM_COL32(17, 21, 31, 220));
+    ImU32 bg = disabled
+        ? IM_COL32(13, 16, 24, 185)
+        : (active ? IM_COL32(34, 44, 64, 246) : (hov ? IM_COL32(26, 33, 48, 236) : IM_COL32(17, 21, 31, 220)));
+    ImU32 border = disabled
+        ? IM_COL32(52, 58, 72, 130)
+        : ((active || hov) ? acc : IM_COL32(72, 82, 106, 165));
     dl->AddRectFilled(pos, p1, bg, 8.0f);
-    dl->AddRect(pos, p1, (active || hov) ? acc : IM_COL32(72, 82, 106, 165), 8.0f, 0, active ? 1.9f : 1.1f);
-    DrawTxtCentered(dl, font, ImVec2(pos.x + sz.x * 0.5f, pos.y + sz.y * 0.5f), active ? acc : pal::IvoryText, lbl);
-    return clk;
+    dl->AddRect(pos, p1, border, 8.0f, 0, active ? 1.9f : 1.1f);
+    DrawTxtCentered(dl, font, ImVec2(pos.x + sz.x * 0.5f, pos.y + sz.y * 0.5f),
+                    disabled ? IM_COL32(118, 124, 138, 190) : (active ? acc : pal::IvoryText), lbl);
+    return !disabled && clk;
 }
 
 bool DrawPlayButton(const char* id, ImVec2 pos, ImVec2 sz, const char* lbl, ImFont* font, ImDrawList* dl) {
@@ -89,26 +95,51 @@ void ArcadeHub::LoadProfile() {
         std::ifstream f("data/profile_save.json");
         nlohmann::json j;
         f >> j;
-        profile_.primordiaStars = j.value("primordia_stars", 0);
-        profile_.helioBestWave = j.value("helio_best_wave", 1);
-        profile_.helioBossesDefeated = j.value("helio_bosses_defeated", 0);
-        profile_.helioHighScore = j.value("helio_high_score", 0);
-        profile_.savedGraphicsQuality = j.value("graphics_quality", -1);
+        if (!j.is_object()) return;
+        profile_.primordiaStars = std::clamp(j.value("primordia_stars", 0), 0, 36);
+        profile_.helioBestWave = std::clamp(j.value("helio_best_wave", 0), 0, 999);
+        profile_.helioBossesDefeated = std::clamp(j.value("helio_bosses_defeated", 0), 0, 9999);
+        profile_.helioHighScore = std::clamp(j.value("helio_high_score", 0), 0, 99999999);
+        profile_.savedGraphicsQuality = std::clamp(j.value("graphics_quality", -1), -1, 3);
+        if (j.contains("audio_muted") || j.contains("master_volume") || j.contains("music_volume")) {
+            profile_.hasSavedAudio = true;
+            profile_.savedAudioMuted = j.value("audio_muted", false);
+            profile_.savedMasterVolume = std::clamp(j.value("master_volume", 0.72f), 0.0f, 1.0f);
+            profile_.savedMusicVolume = std::clamp(j.value("music_volume", 0.55f), 0.0f, 1.0f);
+        }
     } catch (...) {}
 }
 
 void ArcadeHub::SaveProfile() const {
     try {
-        std::filesystem::create_directories("data");
+        std::error_code ec;
+        std::filesystem::create_directories("data", ec);
         nlohmann::json j = {
             {"primordia_stars", profile_.primordiaStars},
             {"helio_best_wave", profile_.helioBestWave},
             {"helio_bosses_defeated", profile_.helioBossesDefeated},
             {"helio_high_score", profile_.helioHighScore},
-            {"graphics_quality", profile_.savedGraphicsQuality}
+            {"graphics_quality", profile_.savedGraphicsQuality},
+            {"audio_muted", profile_.savedAudioMuted},
+            {"master_volume", profile_.savedMasterVolume},
+            {"music_volume", profile_.savedMusicVolume}
         };
-        std::ofstream f("data/profile_save.json");
-        f << j.dump(2);
+        const std::filesystem::path tmpPath = "data/profile_save.json.tmp";
+        const std::filesystem::path dstPath = "data/profile_save.json";
+        {
+            std::ofstream f(tmpPath, std::ios::trunc);
+            if (!f.is_open()) return;
+            f << j.dump(2);
+            f.flush();
+            if (!f.good()) return;
+        }
+        std::filesystem::rename(tmpPath, dstPath, ec);
+        if (ec) {
+            ec.clear();
+            std::filesystem::remove(dstPath, ec);
+            ec.clear();
+            std::filesystem::rename(tmpPath, dstPath, ec);
+        }
     } catch (...) {}
 }
 
@@ -201,10 +232,20 @@ HubActions ArcadeHub::Draw(RenderConfig& config, const story::StoryState& storyS
             } else {
                 config.musicVolume = (config.musicVolume > 0.05f) ? 0.0f : 0.55f;
             }
+            profile_.hasSavedAudio = true;
+            profile_.savedAudioMuted = config.audioMuted;
+            profile_.savedMasterVolume = config.masterVolume;
+            profile_.savedMusicVolume = config.musicVolume;
+            SaveProfile();
         }
         if (DrawHubPill("##HubMute", ImVec2(sw - 184.0f, 11.0f), ImVec2(76.0f, 32.0f),
                         config.audioMuted ? "Muted" : "Audio", pal::BronzeBright, !config.audioMuted, fonts.small, dl)) {
             config.audioMuted = !config.audioMuted;
+            profile_.hasSavedAudio = true;
+            profile_.savedAudioMuted = config.audioMuted;
+            profile_.savedMasterVolume = config.masterVolume;
+            profile_.savedMusicVolume = config.musicVolume;
+            SaveProfile();
         }
         if (DrawHubPill("##HubQuit", ImVec2(sw - 100.0f, 11.0f), ImVec2(82.0f, 32.0f),
                         "Quit", pal::CrimsonAlert, false, fonts.small, dl)) {
@@ -212,6 +253,14 @@ HubActions ArcadeHub::Draw(RenderConfig& config, const story::StoryState& storyS
         }
 
         const float padX = 32.0f;
+        const int clampedSector = std::clamp(nextPrimSectorIdx, 0, 12);
+        const bool hasStoryProgress = storyState.prologueSeen || clampedSector > 0
+            || profile_.helioBestWave > 0 || profile_.helioBossesDefeated > 0;
+        const bool act1Done = (clampedSector >= 5);
+        const bool act2Done = (profile_.helioBossesDefeated >= 1 || profile_.helioBestWave >= 5);
+        const bool storyDone = storyState.epilogueSeen || (clampedSector >= 12 && act2Done);
+        char nextSectorCode[8];
+        std::snprintf(nextSectorCode, sizeof(nextSectorCode), "L%02d", std::clamp(clampedSector + 1, 1, 12));
 
         // =====================================================================
         // TAB 0: WAR ROOM (Unified Story Spotlight + Two-Front Telemetry + 3 Cards)
@@ -226,13 +275,6 @@ HubActions ArcadeHub::Draw(RenderConfig& config, const story::StoryState& storyS
             DrawTxt(dl, fonts.small, ImVec2(padX + 10.0f, hy + 4.0f), pal::LagoonTeal,
                     "100% PROCEDURAL C++20 / OPENGL 4.6 ENGINE  |  NO GAME ENGINE");
             hy += 30.0f;
-
-            // Compute exact unified story campaign position so players ALWAYS know how to Start, Continue, or Shift Acts!
-            const int clampedSector = std::clamp(nextPrimSectorIdx, 0, 12);
-            const bool hasStoryProgress = storyState.prologueSeen || clampedSector > 0 || profile_.helioBestWave > 0;
-            const bool act1Done = (clampedSector >= 5);
-            const bool act2Done = (profile_.helioBossesDefeated >= 1 || profile_.helioBestWave >= 5);
-            const bool storyDone = storyState.epilogueSeen || (clampedSector >= 12 && act2Done);
 
             char continueLbl[64];
             if (!hasStoryProgress) {
@@ -298,8 +340,10 @@ HubActions ArcadeHub::Draw(RenderConfig& config, const story::StoryState& storyS
                     if (DrawHubPill("##HeroNewStoryP", ImVec2(padX + 256.0f, hy + 3.0f), ImVec2(118.0f, 38.0f), "New Story", pal::MoltenEmber, false, fonts.small, dl)) {
                         actions.newStoryFromStart = true;
                     }
-                    if (DrawHubPill("##HeroPlayPrim", ImVec2(padX + 382.0f, hy + 3.0f), ImVec2(142.0f, 38.0f), "Play Primordia", pal::BronzeBright, false, fonts.small, dl)) {
-                        actions.launchPrimordia = true; actions.primordiaLevel = "L01";
+                    char playPrimLbl[32];
+                    std::snprintf(playPrimLbl, sizeof(playPrimLbl), "Play %s", nextSectorCode);
+                    if (DrawHubPill("##HeroPlayPrim", ImVec2(padX + 382.0f, hy + 3.0f), ImVec2(142.0f, 38.0f), playPrimLbl, pal::BronzeBright, false, fonts.small, dl)) {
+                        actions.launchPrimordia = true; actions.primordiaLevel = nextSectorCode;
                     }
                 } else {
                     if (DrawHubPill("##HeroPlayPrim", ImVec2(padX + 256.0f, hy + 3.0f), ImVec2(154.0f, 38.0f), "Skip to L01", pal::MoltenEmber, false, fonts.small, dl)) {
@@ -450,7 +494,7 @@ HubActions ArcadeHub::Draw(RenderConfig& config, const story::StoryState& storyS
                 ImGui::InvisibleButton("##CardPrim", ImVec2(cardW, cardH - 50.0f));
                 bool hov = ImGui::IsItemHovered();
                 if (hov && highlightedExp_ != 1) { highlightedExp_ = 1; actions.previewExperience = 1; }
-                if (ImGui::IsItemClicked()) { actions.launchPrimordia = true; actions.primordiaLevel = "L01"; }
+                if (ImGui::IsItemClicked()) { actions.launchPrimordia = true; actions.primordiaLevel = nextSectorCode; }
                 dl->AddRectFilled(c0, c1, (highlightedExp_ == 1 || hov) ? pal::CardHover : pal::CardBg, 12.0f);
                 dl->AddRect(c0, c1, highlightedExp_ == 1 ? pal::MoltenEmber : IM_COL32(75, 84, 108, 175), 12.0f, 0, highlightedExp_ == 1 ? 2.2f : 1.2f);
 
@@ -465,8 +509,10 @@ HubActions ArcadeHub::Draw(RenderConfig& config, const story::StoryState& storyS
                 DrawTxt(dl, fonts.small, ImVec2(c0.x + 16.0f, c0.y + 112.0f), pal::MoltenEmber, "12 Sectors  |  Water+Lava Sim  |  [F2] Scout POV");
 
                 float bw = (cardW - 44.0f) / 3.0f;
-                if (DrawHubPill("##PCamp", ImVec2(c0.x + 14.0f, c1.y - 44.0f), ImVec2(bw, 30.0f), "Play L01", pal::MoltenEmber, false, fonts.small, dl)) {
-                    actions.launchPrimordia = true; actions.primordiaLevel = "L01";
+                char pCardLbl[24];
+                std::snprintf(pCardLbl, sizeof(pCardLbl), "Play %s", nextSectorCode);
+                if (DrawHubPill("##PCamp", ImVec2(c0.x + 14.0f, c1.y - 44.0f), ImVec2(bw, 30.0f), pCardLbl, pal::MoltenEmber, false, fonts.small, dl)) {
+                    actions.launchPrimordia = true; actions.primordiaLevel = nextSectorCode;
                 }
                 if (DrawHubPill("##PMap", ImVec2(c0.x + 22.0f + bw, c1.y - 44.0f), ImVec2(bw, 30.0f), "12 Sectors", pal::LagoonTeal, false, fonts.small, dl)) {
                     actions.launchPrimordia = true; actions.primordiaCampaignMap = true;
@@ -551,18 +597,25 @@ HubActions ArcadeHub::Draw(RenderConfig& config, const story::StoryState& storyS
                         "Sculpt shorelines, quench volcanic lava into solid Obsidian seawalls, freeze storm tsunamis, and activate Colony Terra-Relays across Veridia's 768m ocean archipelago.",
                         nullptr, colW - 44.0f);
 
-            // All 12 Primordia Story Sectors (Act I: L01-L04, Act II: L05-L08, Act III: L09-L12)
+            // All 12 Primordia Story Sectors aligned with Unified Acts:
+            // Act I: L01-L05 -> (Act II: HELIOCLAST Orbital Front) -> Act III: L06-L12
             const char* allIds[12] = {"L01","L02","L03","L04","L05","L06","L07","L08","L09","L10","L11","L12"};
-            const char* actHdr[3]  = {"ACT I: AWAKENING", "ACT II: BETRAYAL (L06 TWIST)", "ACT III: CATACLYSM FINALE"};
-            const float cellW = (colW - 44.0f - 18.0f) / 4.0f;
-            for (int act = 0; act < 3; ++act) {
-                float ay = p0.y + 148.0f + static_cast<float>(act) * 62.0f;
-                DrawTxt(dl, fonts.small, ImVec2(p0.x + 22.0f, ay), pal::BronzeBright, actHdr[act]);
-                for (int c = 0; c < 4; ++c) {
-                    int idx = act * 4 + c;
+            struct SectorRow { const char* hdr; int startIdx; int count; };
+            const SectorRow rows[3] = {
+                {"ACT I: SURFACE AWAKENING (L01-L05)", 0, 5},
+                {"ACT III: MANTLE COLLAPSE (L06-L09  -  POST-ACT II)", 5, 4},
+                {"ACT III: CATACLYSM FINALE (L10-L12)", 9, 3}
+            };
+            for (int r = 0; r < 3; ++r) {
+                float ay = p0.y + 146.0f + static_cast<float>(r) * 62.0f;
+                DrawTxt(dl, fonts.small, ImVec2(p0.x + 22.0f, ay), pal::BronzeBright, rows[r].hdr);
+                const float cellW = (colW - 44.0f - 6.0f * static_cast<float>(rows[r].count - 1)) / static_cast<float>(rows[r].count);
+                for (int c = 0; c < rows[r].count; ++c) {
+                    int idx = rows[r].startIdx + c;
                     ImVec2 bp(p0.x + 22.0f + static_cast<float>(c) * (cellW + 6.0f), ay + 18.0f);
+                    bool highlight = (idx == std::min(clampedSector, 11));
                     if (DrawHubPill(("##ExpPL" + std::to_string(idx)).c_str(), bp, ImVec2(cellW, 34.0f),
-                                    allIds[idx], pal::MoltenEmber, idx == 0 || idx == 5 || idx == 11, fonts.small, dl)) {
+                                    allIds[idx], highlight ? pal::EmeraldPlay : pal::MoltenEmber, highlight, fonts.small, dl)) {
                         actions.launchPrimordia = true; actions.primordiaLevel = allIds[idx];
                     }
                 }
@@ -610,7 +663,7 @@ HubActions ArcadeHub::Draw(RenderConfig& config, const story::StoryState& storyS
                 DrawTxtCentered(dl, fonts.small, ImVec2(sw * 0.5f, ctaY + 18.0f), pal::EmeraldPlay, cap);
                 if (DrawPlayButton("##HangarDeployP", ImVec2(ctaX + 16.0f, ctaY + 34.0f), ImVec2(ctaW - 32.0f, 38.0f),
                                    "DEPLOY KAI-0 TO VERIDIA", fonts.body, dl)) {
-                    actions.launchPrimordia = true; actions.primordiaLevel = "L01";
+                    actions.launchPrimordia = true; actions.primordiaLevel = nextSectorCode;
                 }
             } else {
                 char cap[96];
@@ -737,61 +790,84 @@ HubActions ArcadeHub::Draw(RenderConfig& config, const story::StoryState& storyS
             }
         }
         // =====================================================================
-        // TAB 3: STORY ARCHIVE (Cutscene Theater + Branching Decisions + Logs)
+        // TAB 3: STORY ARCHIVE (3D Motion Cutscene Theater + Decisions + Logs)
         // =====================================================================
         else if (activeTab_ == 3) {
             DrawTxt(dl, fonts.heading, ImVec2(padX, 72.0f), pal::BronzeBright, "STORY ARCHIVE  //  THE DEFECTOR PROTOCOL");
             DrawTxt(dl, fonts.small, ImVec2(padX, 100.0f), pal::MutedText,
-                    "Replay illustrated story acts, review Directorate classified transmissions, or adjust strategic Command Decisions.");
+                    "Replay real-time 3D story cinematics, review Directorate classified transmissions, or adjust unlocked Command Decisions.");
+
+            if (DrawHubPill("##ArchUnlockAll", ImVec2(sw - padX - 186.0f, 74.0f), ImVec2(186.0f, 30.0f),
+                            archiveUnlockAll_ ? "Archive Demo: UNLOCKED" : "Unlock All (Demo)",
+                            pal::PlasmaViolet, archiveUnlockAll_, fonts.small, dl)) {
+                archiveUnlockAll_ = !archiveUnlockAll_;
+            }
 
             const float cw = (sw - padX * 2.0f - 24.0f) * 0.5f;
             const float cy = 130.0f;
             const float ch = sh - cy - 26.0f;
 
-            // Left Column: 5 Illustrated Cutscenes + Branching Act Decisions
+            // Left Column: 5 Live-3D Motion Cutscenes + Branching Act Decisions
             ImVec2 s0(padX, cy), s1(padX + cw, cy + ch);
             dl->AddRectFilled(s0, s1, pal::CardBg, 14.0f);
             dl->AddRect(s0, s1, pal::BronzeFrame, 14.0f, 0, 1.5f);
-            DrawTxt(dl, fonts.heading, ImVec2(s0.x + 20.0f, s0.y + 16.0f), pal::BronzeBright, "ILLUSTRATED STORY ACTS");
+            DrawTxt(dl, fonts.heading, ImVec2(s0.x + 20.0f, s0.y + 16.0f), pal::BronzeBright, "3D MOTION STORY ACTS");
+
+            const bool cutUnlocked[5] = {
+                true,
+                archiveUnlockAll_ || storyState.act2TwistSeen || act1Done,
+                archiveUnlockAll_ || storyState.orbitalIntroSeen || act1Done || profile_.helioBestWave > 0,
+                archiveUnlockAll_ || storyState.bossIntroSeen || act2Done,
+                archiveUnlockAll_ || storyState.epilogueSeen || storyDone
+            };
 
             const auto& cuts = story::StoryManager::AllCutscenes();
             float by = s0.y + 52.0f;
             for (size_t i = 0; i < cuts.size(); ++i) {
+                const bool unlocked = (i < 5) ? cutUnlocked[i] : archiveUnlockAll_;
                 char lbl[128];
-                std::snprintf(lbl, sizeof(lbl), "[%s]  %s", cuts[i].actLabel.c_str(), cuts[i].title.c_str());
+                if (unlocked) {
+                    std::snprintf(lbl, sizeof(lbl), "[%s]  %s", cuts[i].actLabel.c_str(), cuts[i].title.c_str());
+                } else {
+                    std::snprintf(lbl, sizeof(lbl), "[LOCKED]  %s  (Advance Story to Unlock)", cuts[i].title.c_str());
+                }
                 ImU32 acc = (i == 0) ? pal::EmeraldPlay : ((i == 1 || i == 3) ? pal::CrimsonAlert : pal::LagoonTeal);
                 if (DrawHubPill(("##CutPlay" + std::to_string(i)).c_str(), ImVec2(s0.x + 20.0f, by), ImVec2(cw - 40.0f, 38.0f),
-                                lbl, acc, false, fonts.small, dl)) {
+                                lbl, acc, false, fonts.small, dl, !unlocked)) {
                     actions.replayCutsceneId = static_cast<int>(i);
                 }
                 by += 44.0f;
             }
 
-            // Branching Strategic Command Decisions
+            // Branching Strategic Command Decisions (gated until corresponding Act is reached!)
+            const bool act1DecUnlocked = archiveUnlockAll_ || storyState.act2TwistSeen || storyState.act1Choice != 0 || act1Done;
+            const bool act2DecUnlocked = archiveUnlockAll_ || storyState.bossIntroSeen || storyState.act2Choice != 0 || act2Done;
             float dy = by + 12.0f;
             dl->AddLine(ImVec2(s0.x + 20.0f, dy - 6.0f), ImVec2(s1.x - 20.0f, dy - 6.0f), IM_COL32(204, 162, 88, 95), 1.0f);
             DrawTxt(dl, fonts.body, ImVec2(s0.x + 20.0f, dy), pal::BronzeBright, "STRATEGIC COMMAND DECISIONS");
             dy += 28.0f;
             float dw = (cw - 48.0f) * 0.5f;
-            DrawTxt(dl, fonts.small, ImVec2(s0.x + 20.0f, dy), pal::MutedText, "Act I Allocation (Affects Both Fronts):");
+            DrawTxt(dl, fonts.small, ImVec2(s0.x + 20.0f, dy), pal::MutedText,
+                    act1DecUnlocked ? "Act I Allocation (Affects Both Fronts):" : "Act I Allocation (Unlocks after Sector L05):");
             dy += 20.0f;
             if (DrawHubPill("##Dec1A", ImVec2(s0.x + 20.0f, dy), ImVec2(dw, 32.0f),
-                            "Shield Veridia (+Uplift/Cryo)", pal::EmeraldPlay, storyState.act1Choice == 1, fonts.small, dl)) {
+                            "Shield Veridia (+Uplift/Cryo)", pal::EmeraldPlay, storyState.act1Choice == 1, fonts.small, dl, !act1DecUnlocked)) {
                 actions.setDecisionAct = 1; actions.setDecisionChoice = 1;
             }
             if (DrawHubPill("##Dec1B", ImVec2(s0.x + 28.0f + dw, dy), ImVec2(dw, 32.0f),
-                            "Overclock Foundry (+120L)", pal::LagoonTeal, storyState.act1Choice == 2, fonts.small, dl)) {
+                            "Overclock Foundry (+120L)", pal::LagoonTeal, storyState.act1Choice == 2, fonts.small, dl, !act1DecUnlocked)) {
                 actions.setDecisionAct = 1; actions.setDecisionChoice = 2;
             }
             dy += 42.0f;
-            DrawTxt(dl, fonts.small, ImVec2(s0.x + 20.0f, dy), pal::MutedText, "Act II Crisis Response:");
+            DrawTxt(dl, fonts.small, ImVec2(s0.x + 20.0f, dy), pal::MutedText,
+                    act2DecUnlocked ? "Act II Crisis Response:" : "Act II Crisis Response (Unlocks at Eclipse Sovereign):");
             dy += 20.0f;
             if (DrawHubPill("##Dec2A", ImVec2(s0.x + 20.0f, dy), ImVec2(dw, 32.0f),
-                            "Stabilize Mantle (+Petrify/Rain)", pal::MoltenEmber, storyState.act2Choice == 1, fonts.small, dl)) {
+                            "Stabilize Mantle (+Petrify/Rain)", pal::MoltenEmber, storyState.act2Choice == 1, fonts.small, dl, !act2DecUnlocked)) {
                 actions.setDecisionAct = 2; actions.setDecisionChoice = 1;
             }
             if (DrawHubPill("##Dec2B", ImVec2(s0.x + 28.0f + dw, dy), ImVec2(dw, 32.0f),
-                            "Arm Orbital Array (+25 HP/-CD)", pal::PlasmaViolet, storyState.act2Choice == 2, fonts.small, dl)) {
+                            "Arm Orbital Array (+25 HP/-CD)", pal::PlasmaViolet, storyState.act2Choice == 2, fonts.small, dl, !act2DecUnlocked)) {
                 actions.setDecisionAct = 2; actions.setDecisionChoice = 2;
             }
 

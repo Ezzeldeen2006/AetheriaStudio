@@ -25,6 +25,12 @@ void main() {
         hdr += bloom * uPostNearFarBloom.w;
     }
 
+    // Sanitize NaN/Inf from any HDR pass so bloom/tonemap never produces black/white pixels
+    if (any(isnan(hdr)) || any(isinf(hdr))) {
+        hdr = vec3(0.0);
+    }
+    hdr = max(hdr, vec3(0.0));
+
     // Subtle electric flash kick on Boss / Storm surge
     float flash = clamp(uPostCinematicFx.z, 0.0, 1.0);
     hdr += vec3(0.14, 0.20, 0.34) * flash * 0.45;

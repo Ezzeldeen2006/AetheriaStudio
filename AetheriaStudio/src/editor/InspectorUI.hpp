@@ -42,6 +42,8 @@ struct InspectorActions {
     bool gizmoOverOrUsing = false;
     bool requestExitInspector = false;
     bool requestReturnToHub = false;
+    int requestHelioSwitchArena = -1;
+    bool requestHelioBossShowcase = false;
 };
 
 class InspectorUI {

@@ -154,7 +154,10 @@ void main() {
         float carve = 6.8 * fall * fall * vSafe;
         float sandTake = min(sand, carve);
         sand = max(0.0, sand - sandTake);
-        bed  = max(bed - (carve - sandTake), -10.5);
+        float bedCarve = carve - sandTake;
+        if (bed > -10.5) {
+            bed = max(bed - bedCarve, -10.5);
+        }
         obs.r = max(0.0, obs.r - 1.2 * fall);
         obs.g = max(obs.g, 4.0 * fall * (1.0 - fall) * 0.95);
         vfw.r = max(0.0, vfw.r - 0.8 * fall);

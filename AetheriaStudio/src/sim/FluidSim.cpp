@@ -283,6 +283,7 @@ void FluidSim::ResetWater(bool fillOcean) {
     metrics_.initialVolumeM3 = exactInitVol;
     metrics_.totalVolumeM3 = exactInitVol;
     baselineCaptured_ = fillOcean;
+    hasValidReadback_ = false;
 }
 
 void FluidSim::QueueWaterDrop(float worldX, float worldZ, float radius, float addedHeight) {
@@ -326,7 +327,7 @@ void FluidSim::UploadFluidUbo(const RenderConfig& config, bool includeWaterDrop,
     ubo.physParams = glm::vec4(subDt, 9.81f, std::clamp(config.pipeArea * 1.45f, 0.2f, 6.5f), 0.9985f);
     ubo.springParams = glm::vec4(
         springXZ_.x, springXZ_.y, 8.5f,
-        (config.springEnabled && !config.closedBasinMode) ? config.springRate : 0.0f);
+        (hasSpringShrine_ && config.springEnabled && !config.closedBasinMode) ? config.springRate : 0.0f);
     ubo.dropParams = includeWaterDrop ? pendingDrop_ : glm::vec4(0.0f);
     ubo.tsunamiParams = glm::vec4(
         static_cast<float>(tsunamiEdge_),
@@ -438,7 +439,7 @@ void FluidSim::StepTick(const RenderConfig& config, rhi::ShaderManager& shaders)
         glBindImageTexture(rhi::kImgSlot5, obsidian_.Id(), 0, GL_FALSE, 0, GL_READ_ONLY, GL_RG16F);
         glUseProgram(progBrush);
         glDispatchCompute(groups, groups, 1);
-        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
+        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
     }
 
     // 0b. One-shot Elemental Totem Powers & Wildfire Ignition
@@ -460,7 +461,7 @@ void FluidSim::StepTick(const RenderConfig& config, rhi::ShaderManager& shaders)
                 pUbo.cursorPosRad = pw;
                 uboBrush_.SubData(0, sizeof(pUbo), &pUbo);
                 glDispatchCompute(groups, groups, 1);
-                glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
+                glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
             }
             // Restore active BrushUBO for downstream render passes (cursor ring)
             uboBrush_.SubData(0, sizeof(pendingBrush_), &pendingBrush_);
@@ -552,7 +553,7 @@ void FluidSim::StepTick(const RenderConfig& config, rhi::ShaderManager& shaders)
         glBindImageTexture(rhi::kImgSlot6, vegFireWet_[vegIdx_].Id(), 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA16F);
         glUseProgram(progReact);
         glDispatchCompute(groups, groups, 1);
-        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
+        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
     }
 
     // 3b. Every 2 ticks: Symmetric Sand Talus Erosion + Moisture Vegetation & Cellular Wildfire
@@ -590,13 +591,15 @@ void FluidSim::StepTick(const RenderConfig& config, rhi::ShaderManager& shaders)
 
     // 3c. 64x64 Gameplay Walkability Bitmask, Village Hazard Probes & Cozy Hearth Smoke (< 0.015 ms)
     if (GLuint progProbes = shaders.Get("gameplay_probes")) {
-        // Zero walkMaskBits on GPU before atomicOr (zero CPU->GPU migration!)
+        // Zero walkMaskBits on GPU before atomicOr (ensure preceding SSBO writes finish before clear!)
+        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
         const uint32_t zeroBit = 0u;
         glClearNamedBufferSubData(
             ssboProbes_.Id(), GL_R32UI,
             static_cast<GLintptr>(offsetof(rhi::SimProbesGPU, walkMaskBits)),
             sizeof(rhi::SimProbesGPU::walkMaskBits),
             GL_RED_INTEGER, GL_UNSIGNED_INT, &zeroBit);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, rhi::kSsboProbes, ssboProbes_.Id());
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, rhi::kSsboParticles, ssboParticles_.Id());
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, rhi::kSsboParticleMeta, ssboParticleMeta_.Id());
@@ -697,6 +700,7 @@ void FluidSim::PollAsyncMetrics() {
             GLenum status = glClientWaitSync(readbackFence_[slot], 0, 0);
             if (status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED) {
                 DecodeMetrics(*readbackPtr_[slot]);
+                hasValidReadback_ = true;
                 if (probeReadbackPtr_[slot]) {
                     latestProbes_ = *probeReadbackPtr_[slot];
                 }
@@ -730,6 +734,10 @@ FluidMetrics FluidSim::FlushFinalMetrics(rhi::ShaderManager& shaders) {
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
 
     if (readbackBuf_[0] && readbackPtr_[0]) {
+        if (readbackFence_[0]) {
+            glDeleteSync(readbackFence_[0]);
+            readbackFence_[0] = nullptr;
+        }
         glCopyNamedBufferSubData(ssboMetrics_.Id(), readbackBuf_[0].Id(), 0, 0, sizeof(rhi::SimMetricsGPU));
         glMemoryBarrier(GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT);
         glFinish();

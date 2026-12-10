@@ -120,10 +120,15 @@ bool FindClosestBlockedGap64(
     float worldSize,
     glm::vec2& outGapXZ) noexcept {
     if (worldSize <= 1.0f) return false;
-    auto isWalkable = [&](int x, int y) -> bool {
+    auto isWalkableRaw = [&](int x, int y) -> bool {
         if (x < 0 || x >= 64 || y < 0 || y >= 64) return false;
         uint32_t bit = static_cast<uint32_t>(y * 64 + x);
         return ((walkMaskBits[bit >> 5u] >> (bit & 31u)) & 1u) != 0u;
+    };
+    auto isWalkable = [&](int x, int y) -> bool {
+        if (isWalkableRaw(x, y)) return true;
+        return (isWalkableRaw(x - 1, y) && isWalkableRaw(x + 1, y)) ||
+               (isWalkableRaw(x, y - 1) && isWalkableRaw(x, y + 1));
     };
     auto toGrid = [&](const glm::vec2& xz) -> glm::ivec2 {
         float u = (xz.x + worldSize * 0.5f) / worldSize;
@@ -140,20 +145,36 @@ bool FindClosestBlockedGap64(
 
     glm::ivec2 s = toGrid(startXZ);
     glm::ivec2 g = toGrid(goalXZ);
+    // Match HasSafeWalkablePath64: snap start within radius 2 so building plinths don't misplace BRIDGE HERE!
+    if (!isWalkable(s.x, s.y)) {
+        bool snapped = false;
+        for (int r = 1; r <= 2 && !snapped; ++r) {
+            for (int dy = -r; dy <= r && !snapped; ++dy) {
+                for (int dx = -r; dx <= r && !snapped; ++dx) {
+                    if (isWalkable(s.x + dx, s.y + dy)) {
+                        s.x += dx;
+                        s.y += dy;
+                        snapped = true;
+                    }
+                }
+            }
+        }
+    }
+
     std::array<uint8_t, 64 * 64> visited{};
     std::queue<glm::ivec2> q;
     q.push(s);
     visited[static_cast<size_t>(s.y * 64 + s.x)] = 1;
 
-    static constexpr int kDx[4] = {-1, 1, 0, 0};
-    static constexpr int kDy[4] = {0, 0, -1, 1};
+    static constexpr int kDx[8] = {-1, 1, 0, 0, -1, 1, -1, 1};
+    static constexpr int kDy[8] = {0, 0, -1, 1, -1, -1, 1, 1};
     float bestDist = 1e9f;
     bool found = false;
 
     while (!q.empty()) {
         glm::ivec2 cur = q.front();
         q.pop();
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < 8; ++k) {
             int nx = cur.x + kDx[k];
             int ny = cur.y + kDy[k];
             if (nx < 0 || nx >= 64 || ny < 0 || ny >= 64) continue;

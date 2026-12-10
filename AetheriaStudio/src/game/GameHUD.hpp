@@ -88,6 +88,15 @@ struct HudViewState {
 //   - Fast-Flick 8-Wedge Radial Spirit Wheel [Shift], KAI Spirit Guide & [B] AI Vision Overlay
 class GameHUD {
 public:
+    void ResetTransientState(bool clearMute = false) const noexcept {
+        kaiMinimized_ = false;
+        kaiPopupOpen_ = true;
+        if (clearMute) kaiTipsMuted_ = false;
+        kaiHasUnread_ = false;
+        kaiLastSeenRev_ = 0;
+        kaiPopupAge_ = 0.0f;
+    }
+
     HudActions Draw(
         const GameDirector& director,
         const BreathController& breath,
@@ -119,6 +128,7 @@ private:
     mutable bool kaiMinimized_ = false;
     mutable bool kaiPopupOpen_ = true;
     mutable bool kaiTipsMuted_ = false;
+    mutable bool kaiHasUnread_ = false;
     mutable uint64_t kaiLastSeenRev_ = 0;
     mutable float kaiPopupAge_ = 0.0f;
 };

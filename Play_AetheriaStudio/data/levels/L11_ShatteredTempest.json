@@ -20,22 +20,23 @@
   },
   "disasters": [
     {
-      "time_sec": 16.0,
+      "time_sec": 20.0,
       "kind": "eruption",
       "strength": 9.5,
-      "duration_sec": 24.0,
+      "duration_sec": 22.0,
       "label": "Sea-Mount Eruption"
     },
     {
-      "time_sec": 40.0,
+      "time_sec": 44.0,
       "kind": "wildfire",
       "strength": 27.0,
       "x": 78.0,
       "z": 30.0,
+      "village_index": 1,
       "label": "East Island Inferno"
     },
     {
-      "time_sec": 62.0,
+      "time_sec": 64.0,
       "kind": "tsunami",
       "strength": 13.5,
       "edge": "south",

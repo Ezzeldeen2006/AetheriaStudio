@@ -161,6 +161,7 @@ void HelioclastSim::Initialize(int arenaIdx, bool sandboxMode) {
     orbitalStrikeTimer_ = 0.0f;
     reactionPulseTimer_ = 0.0f;
     reactionAudioCooldown_ = 0.0f;
+    bossDisruptCooldown_ = 0.0f;
     beamParticleTimer_ = 0.0f;
 
     comboCount_ = 0;
@@ -170,7 +171,7 @@ void HelioclastSim::Initialize(int arenaIdx, bool sandboxMode) {
     nextConstructId_ = 1;
     nextEnemyId_ = 1;
     selectedConstructId_ = -1;
-    bestWaveReached_ = 1;
+    bestWaveReached_ = 0;
     bossesDefeated_ = 0;
     thermalShocksTotal_ = 0;
     highScore_ = 0;
@@ -178,6 +179,7 @@ void HelioclastSim::Initialize(int arenaIdx, bool sandboxMode) {
     loadoutFlareDurMult_ = 1.0f;
     loadoutCdMult_ = 1.0f;
 
+    isBossShowcase_ = false;
     isAIArena_ = false;
     arenaFitness_ = 90;
     arenaTitle_ = ArenaName();
@@ -233,10 +235,20 @@ void HelioclastSim::PlaceStarterRig() {
     float prismYaw = prism.yawRad;
     glm::vec2 blueDir(std::cos(prismYaw + 0.30f), std::sin(prismYaw + 0.30f));
 
+    // Scan directly along the refracted blue beam so the starter Mirror ALWAYS spawns lit!
+    glm::vec2 mirPos = FindNearestLegalSpot(p1 + blueDir * 24.0f);
+    static constexpr float kMirDists[7] = {20.0f, 26.0f, 32.0f, 15.0f, 38.0f, 44.0f, 12.0f};
+    for (float d : kMirDists) {
+        glm::vec2 cand = p1 + blueDir * d;
+        if (CanPlaceAt(cand, -1)) {
+            mirPos = cand;
+            break;
+        }
+    }
     OpticalConstruct mir;
     mir.id = nextConstructId_++;
     mir.kind = ConstructKind::HeliostatMirror;
-    mir.posXZ = FindNearestLegalSpot(p1 + blueDir * 24.0f);
+    mir.posXZ = mirPos;
     mir.yawRad = prismYaw - 1.38f;
     constructs_.push_back(mir);
     selectedConstructId_ = mir.id;
@@ -371,13 +383,16 @@ void HelioclastSim::SolveOptics() {
     solver_.Solve(emitters_, constructs_, kArenaRadius, beams_, reactions_);
     float capMult = (1.0f + 0.18f * static_cast<float>(relicStacks_[static_cast<size_t>(RelicKind::SolarCapacitor)])) * loadoutWattageMult_;
     float flareMult = (solarFlareTimer_ > 0.0f) ? 2.4f : 1.0f;
-    if (capMult > 1.01f || flareMult > 1.01f) {
+    if (std::abs(capMult - 1.0f) > 1e-3f || flareMult > 1.01f) {
         for (auto& b : beams_) {
             b.power *= capMult * flareMult;
-            if (flareMult > 1.01f) b.width *= 1.45f;
+            if (flareMult > 1.01f) b.width = std::min(b.width * 1.45f, 3.2f);
         }
         for (auto& r : reactions_) {
             r.power *= capMult * (flareMult > 1.01f ? 2.2f : 1.0f);
+        }
+        for (auto& c : constructs_) {
+            c.incomingPower *= capMult * flareMult;
         }
     }
     threatGrid_.Rebuild(beams_, reactions_, kArenaRadius);
@@ -649,13 +664,14 @@ bool HelioclastSim::ComputeAimHandlePosXZ(const OpticalConstruct& c, glm::vec2& 
     }
     glm::vec2 dir(std::cos(c.yawRad), std::sin(c.yawRad));
     if (c.kind == ConstructKind::HeliostatMirror) {
+        float bestPow = -1.0f;
         for (const auto& b : beams_) {
-            if (b.sourceConstructId == c.id) {
+            if (b.sourceConstructId == c.id && b.power > bestPow) {
                 glm::vec2 d = b.endXZ - b.startXZ;
                 float len = glm::length(d);
                 if (len > 0.1f) {
+                    bestPow = b.power;
                     dir = d / len;
-                    break;
                 }
             }
         }
@@ -810,6 +826,7 @@ bool HelioclastSim::StartNextWave() {
 }
 
 void HelioclastSim::SpawnBossNow() {
+    if (relicDraftOpen_) return;
     SpawnEnemy(AnomalyKind::EclipseSovereign, 0, 1.0f + static_cast<float>(wave_) * 0.12f);
     waveActive_ = true;
     waitingForFirstWave_ = false;
@@ -818,10 +835,21 @@ void HelioclastSim::SpawnBossNow() {
 
 void HelioclastSim::SpawnShowcaseBossRig() {
     Initialize(2, true); // Shattered Prism Citadel in Sandbox
+    isBossShowcase_ = true;
+    ClearArenaConstructs(); // Prevent starter prism collision with showcase Pentaprism!
     waitingForFirstWave_ = false;
     onboarding_.completed = true;
-    // Build an impressive Pentaprism + Condenser + Apex Singularity showcase rig
-    int pId = PlaceConstruct(ConstructKind::DispersionPrism, FindNearestLegalSpot({-26.0f, -14.0f}), 0.4f);
+    // Place showcase Pentaprism squarely on Emitter 0's white beam, plus Condenser, Amp & Hex-Quasar Singularity!
+    glm::vec2 pPos = FindNearestLegalSpot({-22.0f, -12.0f});
+    if (!emitters_.empty()) {
+        const auto& em = emitters_[0];
+        static constexpr float kDists[6] = {54.0f, 44.0f, 64.0f, 36.0f, 72.0f, 28.0f};
+        for (float d : kDists) {
+            glm::vec2 cand = em.posXZ + em.dirXZ * d;
+            if (CanPlaceAt(cand, -1)) { pPos = cand; break; }
+        }
+    }
+    int pId = PlaceConstruct(ConstructKind::DispersionPrism, pPos, 0.35f);
     if (pId >= 0) {
         UpgradeConstruct(pId, 2);
         UpgradeConstruct(pId, 2);
@@ -905,7 +933,7 @@ void HelioclastSim::TogglePause() noexcept {
     else if (mode_ == HelioMode::Paused) mode_ = HelioMode::Playing;
 }
 
-HelioTickOutput HelioclastSim::StepTick(float dt) {
+HelioTickOutput HelioclastSim::StepTick(float dt, int manualAimConstructId, bool freezeCombat) {
     HelioTickOutput out;
     if (mode_ != HelioMode::Playing || relicDraftOpen_) return out;
 
@@ -918,6 +946,33 @@ HelioTickOutput HelioclastSim::StepTick(float dt) {
         } else {
             ++i;
         }
+    }
+
+    if (freezeCombat) {
+        // Keep optical deck visibly alive (Apex Singularity spin + ambient laser sparkles) while freezing enemy advance & Solar Heart damage!
+        bool needSpin = false;
+        for (auto& c : constructs_) {
+            if (c.kind == ConstructKind::ApexSingularity) {
+                c.yawRad += dt * (0.75f + static_cast<float>(c.pathTier[2]) * 0.30f);
+                while (c.yawRad > kPi) c.yawRad -= 2.0f * kPi;
+                needSpin = true;
+            }
+        }
+        if (needSpin) SolveOptics();
+        beamParticleTimer_ += dt;
+        if (beamParticleTimer_ >= 0.14f && !beams_.empty()) {
+            beamParticleTimer_ = 0.0f;
+            const auto& b = beams_[static_cast<size_t>(nextEnemyId_ + thermalShocksTotal_) % beams_.size()];
+            glm::vec2 mid = 0.5f * (b.startXZ + b.endXZ);
+            out.particles.push_back(HelioParticleEvent{
+                {mid.x, 1.5f, mid.y}, {0.0f, 3.2f, 0.0f},
+                SpectrumToColor(b.spectrum) * 1.8f, 0.55f, 0.50f, 0});
+        }
+        return out;
+    }
+
+    if (bossDisruptCooldown_ > 0.0f) {
+        bossDisruptCooldown_ = std::max(0.0f, bossDisruptCooldown_ - dt);
     }
 
     if (comboTimer_ > 0.0f) {
@@ -946,8 +1001,9 @@ HelioTickOutput HelioclastSim::StepTick(float dt) {
             needOpticsResolve = true;
         }
 
-        // Path-B Heliostat Mirror Auto-Tracking Servo (only spins when receiving laser power!)
-        if (c.kind == ConstructKind::HeliostatMirror && c.pathTier[1] >= 1 && c.incomingPower > 0.1f && !enemies_.empty()) {
+        // Path-B Heliostat Mirror Auto-Tracking Servo (yields while player manually drags Aim Orb!)
+        if (c.kind == ConstructKind::HeliostatMirror && c.pathTier[1] >= 1 && c.incomingPower > 0.1f
+            && !enemies_.empty() && c.id != manualAimConstructId) {
             const AnomalyEnemy* target = nullptr;
             float bestScore = -1e9f;
             for (const auto& e : enemies_) {
@@ -967,7 +1023,7 @@ HelioTickOutput HelioclastSim::StepTick(float dt) {
                 glm::vec2 inDir(0.0f, 1.0f);
                 float bestPow = -1.0f;
                 for (const auto& b : beams_) {
-                    if (b.sourceConstructId != c.id && glm::length(b.endXZ - c.posXZ) <= c.radius + 0.85f) {
+                    if (b.hitConstructId == c.id) {
                         glm::vec2 d = b.endXZ - b.startXZ;
                         float len = glm::length(d);
                         if (len > 0.05f && b.power > bestPow) {
@@ -976,9 +1032,11 @@ HelioTickOutput HelioclastSim::StepTick(float dt) {
                         }
                     }
                 }
-                const bool foundIn = (bestPow > 0.0f);
-                glm::vec2 bisector = foundIn ? (toE - inDir) : glm::vec2(0.0f);
-                if (glm::length(bisector) > 0.05f) {
+                if (bestPow > 0.0f) {
+                    glm::vec2 bisector = toE - inDir;
+                    if (glm::length(bisector) <= 0.06f) {
+                        bisector = glm::vec2(-inDir.y, inDir.x); // Grazing straight-through fallback
+                    }
                     float desiredYaw = std::atan2(bisector.y, bisector.x);
                     // Mirrors are double-sided (n == -n), wrap error into [-PI/2, PI/2] to avoid 180-deg swings!
                     float diff = WrapAngleDiff(desiredYaw, c.yawRad);
@@ -1142,11 +1200,13 @@ HelioTickOutput HelioclastSim::StepTick(float dt) {
             PushCallout({0.0f, 5.5f, 0.0f}, wBuf, {0.35f, 1.0f, 0.65f}, 1.8f);
 
             if (!endlessMode_ && wave_ >= kMaxCampaignWaves) {
+                bestWaveReached_ = std::max(bestWaveReached_, wave_);
                 mode_ = HelioMode::Victory;
                 out.victory = true;
                 SetLux("VICTORY! The Solar Heart blazes eternal across the prism sanctum!", 3);
                 return out;
             }
+            bestWaveReached_ = std::max(bestWaveReached_, wave_); // Record highest CLEARED wave!
             if (wave_ == 2 || wave_ == 4 || wave_ == 6 || wave_ == 8 || wave_ == 10 || wave_ == 14 || wave_ == 18
                 || (endlessMode_ && wave_ >= 20 && (wave_ % 4 == 0))) {
                 OpenRelicDraft();
@@ -1154,38 +1214,50 @@ HelioTickOutput HelioclastSim::StepTick(float dt) {
                 SetLux("Wave cleared! Upgrade or drag your towers before launching the next wave!", 0);
             }
             ++wave_;
-            bestWaveReached_ = std::max(bestWaveReached_, wave_);
             waveCountdown_ = 8.0f;
             }
         }
     }
 
-    // Elemental Cross-Beam Reactions: ONLY detonate & emit SFX when an enemy is actually struck!
+    // Elemental Cross-Beam Reactions: ONLY detonate & reset cooldown when an enemy is actually struck!
     reactionPulseTimer_ += dt;
-    if (reactionPulseTimer_ >= 0.55f && !reactions_.empty()) {
-        reactionPulseTimer_ = 0.0f;
+    if (reactionPulseTimer_ >= 0.55f && !reactions_.empty() && !enemies_.empty()) {
         float rxMult = 1.0f + 0.35f * static_cast<float>(relicStacks_[static_cast<size_t>(RelicKind::CryoThermalLens)]);
         float extraSlow = 1.0f * static_cast<float>(relicStacks_[static_cast<size_t>(RelicKind::CryoThermalLens)]);
+        bool anyReactionHit = false;
+        int calloutsThisTick = 0;
         for (const auto& rx : reactions_) {
             bool hitAnyEnemy = false;
+            float totalRxDmg = 0.0f;
             for (auto& e : enemies_) {
                 if (glm::length(e.posXZ - rx.posXZ) < 9.5f) {
                     hitAnyEnemy = true;
                     float mult = ((e.meltTimer > 0.0f) ? 1.85f : 1.0f) * rxMult;
+                    float dmg = 0.0f;
                     if (rx.kind == 0) { // Thermal-Shock (R+B)
-                        e.hp -= rx.power * 1.65f * mult;
+                        dmg = rx.power * 1.65f * mult;
                         e.slowTimer = std::max(e.slowTimer, 1.6f + extraSlow);
                     } else if (rx.kind == 1) { // Harmonic Melt (R+G)
-                        e.hp -= rx.power * 1.0f * mult;
+                        dmg = rx.power * 1.0f * mult;
                         e.meltTimer = std::max(e.meltTimer, 4.0f);
                     } else { // Cryo Shatter (G+B)
-                        e.hp -= rx.power * 1.15f * mult;
+                        dmg = rx.power * 1.15f * mult;
                         e.slowTimer = std::max(e.slowTimer, 3.5f + extraSlow);
                     }
+                    e.hp -= dmg;
+                    totalRxDmg += dmg;
                     e.hitFlash = 1.0f;
                 }
             }
             if (!hitAnyEnemy) continue;
+            anyReactionHit = true;
+
+            if (rx.sourceA >= 0) {
+                if (auto* cA = FindConstructMutable(rx.sourceA)) cA->totalDamage += totalRxDmg * 0.5f;
+            }
+            if (rx.sourceB >= 0) {
+                if (auto* cB = FindConstructMutable(rx.sourceB)) cB->totalDamage += totalRxDmg * 0.5f;
+            }
 
             ++thermalShocksTotal_;
             highScore_ += 35;
@@ -1211,7 +1283,10 @@ HelioTickOutput HelioclastSim::StepTick(float dt) {
             glm::vec3 col = (rx.kind == 0) ? glm::vec3(1.0f, 0.35f, 0.92f)
                           : ((rx.kind == 1) ? glm::vec3(1.0f, 0.80f, 0.22f)
                                             : glm::vec3(0.32f, 0.96f, 1.0f));
-            PushCallout({rx.posXZ.x, 3.2f, rx.posXZ.y}, label, col, 1.1f);
+            if (calloutsThisTick < 2) {
+                PushCallout({rx.posXZ.x, 3.2f, rx.posXZ.y}, label, col, 1.1f);
+                ++calloutsThisTick;
+            }
 
             out.particles.push_back(HelioParticleEvent{
                 {rx.posXZ.x, 1.3f, rx.posXZ.y}, {0.0f, 0.0f, 0.0f}, col, 7.5f, 0.55f, 1});
@@ -1222,6 +1297,9 @@ HelioTickOutput HelioclastSim::StepTick(float dt) {
                     {std::cos(a) * 14.0f, 7.0f, std::sin(a) * 14.0f},
                     col, 0.85f, 0.55f, 0});
             }
+        }
+        if (anyReactionHit) {
+            reactionPulseTimer_ = 0.0f;
         }
     }
 
@@ -1256,25 +1334,36 @@ HelioTickOutput HelioclastSim::StepTick(float dt) {
                             SpectrumToColor(e.bossWeakness), 1.4f);
             }
             float hpFrac = e.hp / std::max(e.maxHp, 1.0f);
-            if ((e.bossSkullsTriggered == 0 && hpFrac < 0.66f) || (e.bossSkullsTriggered == 1 && hpFrac < 0.33f)) {
+            if (bossDisruptCooldown_ <= 0.0f
+                && ((e.bossSkullsTriggered == 0 && hpFrac < 0.66f) || (e.bossSkullsTriggered == 1 && hpFrac < 0.33f))) {
                 ++e.bossSkullsTriggered;
+                bossDisruptCooldown_ = 1.8f;
                 int disrupted = 0;
-                for (auto& c : constructs_) {
-                    if (c.kind == ConstructKind::HeliostatMirror) {
-                        c.yawRad += (disrupted % 2 == 0) ? 0.28f : -0.28f;
-                        while (c.yawRad > kPi) c.yawRad -= 2.0f * kPi;
-                        while (c.yawRad < -kPi) c.yawRad += 2.0f * kPi;
-                        c.hitFlash = 1.0f;
-                        if (++disrupted >= 2) break;
+                // Prioritize Heliostat Mirrors, then fall back to any aimable Prism/Condenser/Amplifier!
+                auto disruptPass = [&](bool mirrorsOnly) {
+                    for (auto& c : constructs_) {
+                        if (disrupted >= 2) break;
+                        bool match = mirrorsOnly
+                            ? (c.kind == ConstructKind::HeliostatMirror)
+                            : (c.kind == ConstructKind::DispersionPrism || c.kind == ConstructKind::FresnelCondenser || c.kind == ConstructKind::DiffractionAmp);
+                        if (match) {
+                            c.yawRad += (disrupted % 2 == 0) ? 0.28f : -0.28f;
+                            while (c.yawRad > kPi) c.yawRad -= 2.0f * kPi;
+                            while (c.yawRad < -kPi) c.yawRad += 2.0f * kPi;
+                            c.hitFlash = 1.0f;
+                            ++disrupted;
+                        }
                     }
-                }
-                if (disrupted > 0) {
-                    out.trauma = std::max(out.trauma, 0.55f);
-                    PushCallout({e.posXZ.x, 6.2f, e.posXZ.y},
-                                disrupted > 1 ? "MIRRORS DISRUPTED!" : "MIRROR DISRUPTED!",
-                                {1.0f, 0.35f, 0.25f}, 1.6f);
-                    SolveOptics();
-                }
+                };
+                disruptPass(true);
+                if (disrupted < 2) disruptPass(false);
+                out.trauma = std::max(out.trauma, 0.55f);
+                out.particles.push_back(HelioParticleEvent{
+                    {e.posXZ.x, 2.2f, e.posXZ.y}, {0.0f, 0.0f, 0.0f}, {1.0f, 0.30f, 0.28f}, 16.0f, 0.70f, 1});
+                PushCallout({e.posXZ.x, 6.2f, e.posXZ.y},
+                            disrupted > 0 ? (disrupted > 1 ? "OPTICS DISRUPTED!" : "OPTIC DISRUPTED!") : "EMP SHOCKWAVE!",
+                            {1.0f, 0.35f, 0.25f}, 1.6f);
+                if (disrupted > 0) SolveOptics();
             }
         }
 
@@ -1314,7 +1403,7 @@ HelioTickOutput HelioclastSim::StepTick(float dt) {
                         float pullSpd = (3.2f + static_cast<float>(c.pathTier[1]) * 1.1f) * falloff * bossResist;
                         glm::vec2 candidate = e.posXZ + (toC / d) * pullSpd * dt;
                         // Never pull enemies closer to the Solar Heart (0,0) than they already are!
-                        if (glm::length(candidate) >= glm::length(e.posXZ) - 0.05f) {
+                        if (glm::length(candidate) >= glm::length(e.posXZ)) {
                             e.posXZ = candidate;
                         } else {
                             e.slowTimer = std::max(e.slowTimer, 0.45f);

@@ -558,7 +558,6 @@ InspectorActions InspectorUI::DrawHelioclast(
             overOrUsingGizmo = ImGuizmo::IsOver() || ImGuizmo::IsUsing();
             actions.gizmoUsing = ImGuizmo::IsUsing();
             actions.gizmoOverOrUsing = overOrUsingGizmo;
-            actions.gizmoOverOrUsing = overOrUsingGizmo;
         }
         gizmoLockWindowMove_ = actions.viewportHovered || overOrUsingGizmo;
     }
@@ -583,7 +582,7 @@ InspectorActions InspectorUI::DrawHelioclast(
                 std::snprintf(lbl, sizeof(lbl), "Arena %d", a + 1);
                 if (a > 0) ImGui::SameLine();
                 if (ImGui::Button(lbl, ImVec2(thirdBtn, 0.0f))) {
-                    sim.Initialize(a, sim.IsSandbox());
+                    actions.requestHelioSwitchArena = a;
                 }
             }
             float sunA = sim.SunAngleDeg();
@@ -595,7 +594,7 @@ InspectorActions InspectorUI::DrawHelioclast(
             if (ImGui::Button("Summon Boss", ImVec2(halfBtn, 0.0f))) sim.SpawnBossNow();
             if (ImGui::Button("Clear Constructs", ImVec2(halfBtn, 0.0f))) sim.ClearArenaConstructs();
             ImGui::SameLine();
-            if (ImGui::Button("Boss Showcase", ImVec2(halfBtn, 0.0f))) sim.SpawnShowcaseBossRig();
+            if (ImGui::Button("Boss Showcase", ImVec2(halfBtn, 0.0f))) actions.requestHelioBossShowcase = true;
         }
 
         if (ImGui::CollapsingHeader("Optical Constructs (Select for Gizmo)", ImGuiTreeNodeFlags_DefaultOpen)) {

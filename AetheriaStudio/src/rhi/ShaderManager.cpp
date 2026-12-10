@@ -163,11 +163,19 @@ bool ShaderManager::BuildEntry(ProgramEntry& entry) {
         }
     };
 
+    auto recordWatchedOnFailure = [&]() {
+        if (!dependencies.empty()) {
+            entry.watchedFiles = dependencies;
+            CaptureTimestamps(entry);
+        }
+    };
+
     for (const auto& stageDesc : entry.stages) {
         std::filesystem::path absPath = shaderRoot_ / stageDesc.relativePath;
         std::string source;
         std::vector<std::filesystem::path> stack;
         if (!PreprocessFile(absPath, source, dependencies, stack, 0)) {
+            recordWatchedOnFailure();
             cleanupStages();
             return false;
         }
@@ -177,6 +185,7 @@ bool ShaderManager::BuildEntry(ProgramEntry& entry) {
         if (shaderId == 0) {
             lastError_ = "Compile failed (" + stageDesc.relativePath + "):\n" + log;
             Logger::Instance().Error(lastError_);
+            recordWatchedOnFailure();
             cleanupStages();
             return false;
         }
@@ -200,6 +209,7 @@ bool ShaderManager::BuildEntry(ProgramEntry& entry) {
         lastError_ = "Link failed (" + entry.name + "):\n" + log;
         Logger::Instance().Error(lastError_);
         glDeleteProgram(candidateId);
+        recordWatchedOnFailure();
         cleanupStages();
         return false;
     }

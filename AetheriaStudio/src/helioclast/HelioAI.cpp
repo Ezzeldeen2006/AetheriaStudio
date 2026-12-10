@@ -349,9 +349,26 @@ GeneratedArena GenerateAIEvolvedArena(uint32_t seed) {
         float baseRot = RandRange(rng, 0.0f, 2.0f * kPi);
         float curveAmp = RandRange(rng, 0.35f, 0.72f);
 
+        float sunRad = g.sunAngleDeg * (kPi / 180.0f);
+        float emAngles[3] = {
+            std::atan2(-std::sin(sunRad), -std::cos(sunRad)),
+            std::atan2(-std::cos(sunRad),  std::sin(sunRad)),
+            std::atan2(-(-std::sin(sunRad) * 0.6f + std::cos(sunRad) * 0.8f), -(-std::cos(sunRad) * 0.6f - std::sin(sunRad) * 0.8f))
+        };
+        const int emCount = (g.laneCount >= 3) ? 3 : 2;
         float minLen = 1e9f;
         for (int l = 0; l < g.laneCount; ++l) {
             float a0 = baseRot + static_cast<float>(l) * (2.0f * kPi / static_cast<float>(g.laneCount));
+            // Enforce >= 20 deg clearance from Solar Emitter turret angles so portals never overlap emitters!
+            for (int tries = 0; tries < 6; ++tries) {
+                bool clash = false;
+                for (int ei = 0; ei < emCount; ++ei) {
+                    float diff = std::remainder(a0 - emAngles[ei], 2.0f * kPi);
+                    if (std::abs(diff) < 0.36f) { clash = true; break; }
+                }
+                if (!clash) break;
+                a0 += 0.40f;
+            }
             std::vector<glm::vec2> pts;
             const int segs = 5;
             float laneLen = 0.0f;

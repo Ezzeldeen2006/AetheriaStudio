@@ -70,7 +70,8 @@ void main() {
         float freeze = min(hNew, 0.45 * dt);
         hNew -= freeze;
         float bed = imageLoad(uBedrockH, p).r;
-        imageStore(uBedrockH, p, vec4(bed + freeze, 0.0, 0.0, 0.0));
+        if (isnan(bed) || isinf(bed)) bed = 0.0;
+        imageStore(uBedrockH, p, vec4(min(bed + freeze, 125.0), 0.0, 0.0, 0.0));
         vec2 obs = imageLoad(uObsidian, p).rg;
         obs.r = clamp(obs.r + freeze * 1.5, 0.0, 1.0);
         obs.g = max(obs.g, 0.42);

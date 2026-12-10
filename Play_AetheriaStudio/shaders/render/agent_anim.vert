@@ -43,6 +43,10 @@ vec3 RotateZ(vec3 p, float a) {
 
 void main() {
     uint agentIdx = uEntityFlags.z + uint(gl_InstanceID);
+    if (agentIdx >= uAgents.length()) {
+        gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
+        return;
+    }
     AnimAgent ag = uAgents[agentIdx];
 
     int partId    = int(aColorData.a + 0.5);

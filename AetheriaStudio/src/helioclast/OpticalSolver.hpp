@@ -67,12 +67,15 @@ struct BeamSegment {
     float width = 0.7f;
     int bounceDepth = 0;
     int sourceConstructId = -1;
+    int hitConstructId = -1;
 };
 
 struct BeamReaction {
     glm::vec2 posXZ{0.0f};
     int kind = 0; // 0 = ThermalShock (R+B), 1 = HarmonicMelt (R+G), 2 = CryoShatter (G+B)
     float power = 10.0f;
+    int sourceA = -1;
+    int sourceB = -1;
 };
 
 glm::vec3 SpectrumToColor(uint8_t mask) noexcept;

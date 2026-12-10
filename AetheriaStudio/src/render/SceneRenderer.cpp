@@ -285,11 +285,12 @@ void SceneRenderer::AllocateRenderTargets(int width, int height) {
 void SceneRenderer::Resize(int width, int height) {
     width = std::max(width, 64);
     height = std::max(height, 64);
+    // Always resync shared PostFxPasses (HelioclastRenderer Inspector may have resized it!)
+    postFx_.Resize(width, height);
     if (width == width_ && height == height_) {
         return;
     }
     AllocateRenderTargets(width, height);
-    postFx_.Resize(width, height);
     volumetric_.Resize(width, height);
 }
 
@@ -303,7 +304,11 @@ void SceneRenderer::RebuildIsland(uint64_t seed, bool fillOcean, sim::IslandArch
     params.seabedDepth = -16.0f;
     params.seaLevel = 0.0f;
 
-    heightfield_ = sim::GenerateVolcanicIsland(params);
+    LoadGeneratedIsland(sim::GenerateVolcanicIsland(params), fillOcean);
+}
+
+void SceneRenderer::LoadGeneratedIsland(sim::IslandHeightfield&& hf, bool fillOcean) {
+    heightfield_ = std::move(hf);
     fluidSim_.LoadIsland(heightfield_, fillOcean);
     propInstancer_.BuildFromIsland(heightfield_);
     csmForceAllCascades_ = true;
@@ -413,7 +418,7 @@ void SceneRenderer::RebuildIsland(uint64_t seed, bool fillOcean, sim::IslandArch
                 0u, true, true, &hutMesh_
             });
         }
-        glm::mat4 pierMat = glm::translate(glm::mat4(1.0f), glm::vec3(vs.pierPos.x, params.seaLevel + 0.12f, vs.pierPos.z));
+        glm::mat4 pierMat = glm::translate(glm::mat4(1.0f), glm::vec3(vs.pierPos.x, heightfield_.params.seaLevel + 0.12f, vs.pierPos.z));
         pierMat = glm::rotate(pierMat, vs.pierYawRad, glm::vec3(0.0f, 1.0f, 0.0f));
         entities_.push_back(SceneEntity{
             nextId++, vs.name + " Pier",
@@ -424,8 +429,8 @@ void SceneRenderer::RebuildIsland(uint64_t seed, bool fillOcean, sim::IslandArch
     }
 
     Logger::Instance().Info(
-        std::string("Generated 512x512 ") + sim::ArchetypeName(archetype) +
-        " (seed=" + std::to_string(seed) +
+        std::string("Generated 512x512 ") + sim::ArchetypeName(heightfield_.params.archetype) +
+        " (seed=" + std::to_string(heightfield_.params.seed) +
         ", villages=" + std::to_string(heightfield_.stats.villages.size()) +
         ", totems=" + std::to_string(heightfield_.stats.totems.size()) +
         ", land=" + std::to_string(static_cast<int>(heightfield_.stats.landFraction * 100.0f)) + "%" +
@@ -436,9 +441,22 @@ void SceneRenderer::UpdateAnimatedAgents(
     const std::vector<rhi::AnimAgentGPU>& agents,
     const game::AgentDrawRanges& ranges,
     const std::vector<game::TotemRuntimeState>& totems) {
+    constexpr uint32_t kMaxAnimAgents = 256u;
+    auto clampRange = [](uint32_t& off, uint32_t& cnt) {
+        if (off >= kMaxAnimAgents) {
+            off = 0u;
+            cnt = 0u;
+        } else if (off + cnt > kMaxAnimAgents) {
+            cnt = kMaxAnimAgents - off;
+        }
+    };
     agentRanges_ = ranges;
+    clampRange(agentRanges_.villagerOffset, agentRanges_.villagerCount);
+    clampRange(agentRanges_.canoeOffset, agentRanges_.canoeCount);
+    clampRange(agentRanges_.birdOffset, agentRanges_.birdCount);
+    clampRange(agentRanges_.crystalOffset, agentRanges_.crystalCount);
     if (!agents.empty() && ssboAnimAgents_) {
-        size_t count = std::min<size_t>(agents.size(), 256);
+        size_t count = std::min<size_t>(agents.size(), kMaxAnimAgents);
         ssboAnimAgents_.SubData(0, static_cast<GLsizeiptr>(count * sizeof(rhi::AnimAgentGPU)), agents.data());
     }
     awakenedBeams_.clear();
@@ -563,6 +581,14 @@ void SceneRenderer::UploadCameraAndLighting(const Camera& camera, const RenderCo
         lastCsmSunDir_ = currentSunDir_;
     }
     ComputeCsmMatrices(camera, config, currentSunDir_);
+    const bool staggerCsm = config.staggerFarCsm && !csmForceAllCascades_;
+    for (int c = 0; c < rhi::kCsmCascadeCount; ++c) {
+        bool willRender = !staggerCsm || c < 2 || (((csmFrameCounter_ + static_cast<uint32_t>(c)) & 1u) == 0u);
+        csmRenderThisFrame_[c] = willRender;
+        if (willRender) {
+            renderedLightSpaceMatrices_[c] = lightSpaceMatrices_[c];
+        }
+    }
 
     float dayT = std::clamp((currentSunDir_.y + 0.08f) / 0.52f, 0.0f, 1.0f);
     float nightT = std::clamp((-currentSunDir_.y + 0.04f) / 0.20f, 0.0f, 1.0f);
@@ -580,7 +606,7 @@ void SceneRenderer::UploadCameraAndLighting(const Camera& camera, const RenderCo
 
     rhi::LightingUBO lightUbo{};
     for (int c = 0; c < rhi::kCsmCascadeCount; ++c) {
-        lightUbo.lightSpaceMatrices[c] = lightSpaceMatrices_[c];
+        lightUbo.lightSpaceMatrices[c] = renderedLightSpaceMatrices_[c];
     }
     lightUbo.cascadeSplits = cascadeSplits_;
     lightUbo.sunDirIntensity = glm::vec4(currentSunDir_, config.sunIntensity);
@@ -662,12 +688,11 @@ void SceneRenderer::BuildRenderGraph(rhi::ShaderManager& /*shaders*/) {
             glBindTextureUnit(rhi::kTexBedrockH, fluidSim_.BedrockTextureId());
             glBindTextureUnit(rhi::kTexSandH, fluidSim_.SandTextureId());
 
-            const bool stagger = activeConfig_->staggerFarCsm && !csmForceAllCascades_;
             const int maxFoliageCascade = (activeConfig_->quality == GraphicsQuality::Low) ? 1 : 2;
             rhi::PostFxUBO cascadeSelector{};
             for (int c = 0; c < rhi::kCsmCascadeCount; ++c) {
-                // On Low/Medium, alternate far cascades (c=2, c=3) every other frame to halve shadow cost
-                if (stagger && c >= 2 && ((csmFrameCounter_ + static_cast<uint32_t>(c)) & 1u) != 0u) {
+                // On Low/Medium, alternate far cascades (c=2, c=3) every other frame using cached matrices (zero shadow swim!)
+                if (!csmRenderThisFrame_[c]) {
                     continue;
                 }
                 csmFbo_.AttachTextureLayer(GL_DEPTH_ATTACHMENT, csmArray_.Id(), 0, c);

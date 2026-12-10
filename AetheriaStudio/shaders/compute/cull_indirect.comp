@@ -53,6 +53,8 @@ void main() {
         uint localSlot = atomicAdd(uDrawCmds[bucket].instanceCount, 1u);
         if (localSlot < 1024u) {
             uVisibleIndices[uDrawCmds[bucket].baseInstance + localSlot] = idx;
+        } else {
+            atomicMin(uDrawCmds[bucket].instanceCount, 1024u);
         }
     }
 }

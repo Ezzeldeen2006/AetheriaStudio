@@ -16,6 +16,7 @@ struct PendingRay {
     float width = 0.75f;
     int depth = 0;
     int ignoreConstructId = -1;
+    uint64_t visitedMask = 0ULL;
 };
 
 bool RayCircleIntersect(
@@ -48,7 +49,10 @@ bool SegmentIntersect2D(
     glm::vec2 qp = b0 - a0;
     float t = (qp.x * s.y - qp.y * s.x) / rxs;
     float u = (qp.x * r.y - qp.y * r.x) / rxs;
-    if (t > 0.04f && t < 0.96f && u > 0.04f && u < 0.96f) {
+    // World-space 1.0m endpoint padding (eliminates 6m reaction dead zones on long arena-crossing beams!)
+    const float epsA = std::min(0.45f, 1.0f / std::max(glm::length(r), 1.0f));
+    const float epsB = std::min(0.45f, 1.0f / std::max(glm::length(s), 1.0f));
+    if (t > epsA && t < (1.0f - epsA) && u > epsB && u < (1.0f - epsB)) {
         outPt = a0 + r * t;
         return true;
     }
@@ -218,27 +222,30 @@ void OpticalSolver::Solve(
     std::queue<PendingRay> q;
     for (const auto& e : emitters) {
         glm::vec2 d = glm::length(e.dirXZ) > 1e-4f ? glm::normalize(e.dirXZ) : glm::vec2(0.0f, 1.0f);
-        q.push(PendingRay{e.posXZ, d, e.spectrum, e.power, e.width, 0, -1});
+        q.push(PendingRay{e.posXZ, d, e.spectrum, e.power, e.width, 0, -1, 0ULL});
     }
 
     // Apex Singularities autonomously emit 3 rotating multi-spectrum lances (6 at Path C Tier 3+)
-    for (const auto& c : constructs) {
+    for (size_t ci = 0; ci < constructs.size(); ++ci) {
+        const auto& c = constructs[ci];
         if (c.kind == ConstructKind::ApexSingularity) {
             float baseP = (19.0f + static_cast<float>(c.pathTier[0]) * 7.0f) * c.auraPowerMult;
             const bool hexMode = (c.pathTier[2] >= 3);
             const int count = hexMode ? 6 : 3;
             static constexpr uint8_t kSpecs3[3] = {SpecRed, SpecGreen, SpecBlue};
             static constexpr uint8_t kSpecs6[6] = {SpecRed, SpecYellow, SpecGreen, SpecCyan, SpecBlue, SpecMagenta};
+            uint64_t selfBit = (ci < 64u) ? (1ULL << ci) : 0ULL;
             for (int k = 0; k < count; ++k) {
                 float ang = c.yawRad + static_cast<float>(k) * (6.2831853f / static_cast<float>(count));
                 glm::vec2 d(std::cos(ang), std::sin(ang));
                 uint8_t sp = hexMode ? kSpecs6[k] : kSpecs3[k];
-                q.push(PendingRay{c.posXZ, d, sp, baseP, 0.94f, 1, c.id});
+                q.push(PendingRay{c.posXZ, d, sp, baseP, 0.94f, 1, c.id, selfBit});
             }
         }
     }
 
-    std::vector<bool> condenserFired(constructs.size(), false);
+    std::vector<float> condenserFiredPower(constructs.size(), 0.0f);
+    std::vector<uint8_t> condenserFiredMask(constructs.size(), SpecNone);
 
     auto traceQueue = [&]() {
         while (!q.empty() && static_cast<int>(outBeams.size()) < kMaxBeams) {
@@ -250,6 +257,7 @@ void OpticalSolver::Solve(
             float maxT = arenaRadius * 2.2f;
             float b = glm::dot(ray.origin, ray.dir);
             float c = glm::dot(ray.origin, ray.origin) - arenaRadius * arenaRadius;
+            if (c >= 0.0f && b >= 0.0f) continue; // Outside rim pointing outward
             float disc = b * b - c;
             if (disc >= 0.0f) {
                 float tRim = -b + std::sqrt(disc);
@@ -273,15 +281,22 @@ void OpticalSolver::Solve(
                 }
             }
 
-            glm::vec2 endPt = ray.origin + ray.dir * bestT;
+            // Snap incoming beam cleanly to the construct optical core (eliminates 2.6-4.85m visual & hitbox gap!)
+            glm::vec2 endPt = (hitIdx >= 0) ? constructs[static_cast<size_t>(hitIdx)].posXZ : (ray.origin + ray.dir * bestT);
+            int hitCid = (hitIdx >= 0) ? constructs[static_cast<size_t>(hitIdx)].id : -1;
             outBeams.push_back(BeamSegment{
-                ray.origin, endPt, ray.spectrum, ray.power, ray.width, ray.depth, ray.ignoreConstructId
+                ray.origin, endPt, ray.spectrum, ray.power, ray.width, ray.depth, ray.ignoreConstructId, hitCid
             });
 
             if (hitIdx < 0) continue;
-            auto& hit = constructs[hitIdx];
+            auto& hit = constructs[static_cast<size_t>(hitIdx)];
             hit.incomingPower += ray.power;
             hit.incomingMask |= ray.spectrum;
+
+            // Prevent infinite 2-mirror ping-pong loops & kMaxBeams starvation while preserving real bounce chains!
+            const uint64_t hitBit = (hitIdx < 64) ? (1ULL << static_cast<unsigned>(hitIdx)) : 0ULL;
+            if (hitBit != 0ULL && (ray.visitedMask & hitBit) != 0ULL) continue;
+            const uint64_t nextMask = ray.visitedMask | hitBit;
 
             if (ray.depth >= kMaxBounceDepth) continue;
 
@@ -296,17 +311,17 @@ void OpticalSolver::Solve(
                 float bounceDamp = (ray.depth >= 3) ? 0.88f : 1.0f;
                 float outPow = std::min(ray.power * (1.02f + pathA * 0.24f) * hit.auraPowerMult * bounceDamp, 280.0f);
                 float outW = std::min(ray.width * (1.0f + pathA * 0.06f + pathC * 0.08f), 2.4f);
-                q.push(PendingRay{hit.posXZ, refl, ray.spectrum, outPow, outW, ray.depth + 1, hit.id});
+                q.push(PendingRay{hit.posXZ, refl, ray.spectrum, outPow, outW, ray.depth + 1, hit.id, nextMask});
 
                 // Path C Tier 2+: Half-Silvered Splitter lets a pass-through beam continue!
                 if (hit.pathTier[2] >= 2) {
-                    q.push(PendingRay{hit.posXZ, ray.dir, ray.spectrum, outPow * 0.68f, outW * 0.85f, ray.depth + 1, hit.id});
+                    q.push(PendingRay{hit.posXZ, ray.dir, ray.spectrum, outPow * 0.68f, std::min(outW * 0.85f, 2.4f), ray.depth + 1, hit.id, nextMask});
                 }
                 // Path C Tier 4+: Adds flanking reflected beam
                 if (hit.pathTier[2] >= 4) {
                     float a = std::atan2(refl.y, refl.x) + 0.22f;
                     glm::vec2 refl2(std::cos(a), std::sin(a));
-                    q.push(PendingRay{hit.posXZ, refl2, ray.spectrum, outPow * 0.65f, outW * 0.85f, ray.depth + 1, hit.id});
+                    q.push(PendingRay{hit.posXZ, refl2, ray.spectrum, outPow * 0.65f, std::min(outW * 0.85f, 2.4f), ray.depth + 1, hit.id, nextMask});
                 }
             } else if (hit.kind == ConstructKind::DispersionPrism) {
                 if ((ray.spectrum & SpecWhite) == SpecWhite) {
@@ -316,37 +331,50 @@ void OpticalSolver::Solve(
                         float spreadScale = 1.0f + std::max(0.0f, pathC - 3.0f) * 0.14f;
                         static constexpr float kOff5[5] = {-0.38f, -0.19f, 0.0f, 0.19f, 0.38f};
                         static constexpr uint8_t kCol5[5] = {SpecRed, SpecYellow, SpecGreen, SpecCyan, SpecBlue};
+                        float outW = std::min(ray.width * (0.85f + std::max(0.0f, pathC - 3.0f) * 0.10f), 2.4f);
                         for (int k = 0; k < 5; ++k) {
                             float a = hit.yawRad + kOff5[k] * spreadScale;
                             glm::vec2 d(std::cos(a), std::sin(a));
-                            q.push(PendingRay{hit.posXZ, d, kCol5[k], std::min(ray.power * 0.64f * gain * pentaBoost, 280.0f), ray.width * (0.85f + std::max(0.0f, pathC - 3.0f) * 0.10f), ray.depth + 1, hit.id});
+                            q.push(PendingRay{hit.posXZ, d, kCol5[k], std::min(ray.power * 0.64f * gain * pentaBoost, 280.0f), outW, ray.depth + 1, hit.id, nextMask});
                         }
                     } else {
                         // Snell's Law RGB Chromatic Dispersion
                         static constexpr float kOffsets[3] = {-0.30f, 0.0f, 0.30f};
                         static constexpr uint8_t kCols[3]  = {SpecRed, SpecGreen, SpecBlue};
+                        float outW = std::min(ray.width * 0.88f, 2.4f);
                         for (int k = 0; k < 3; ++k) {
                             float a = hit.yawRad + kOffsets[k] * (1.0f + pathC * 0.12f);
                             glm::vec2 d(std::cos(a), std::sin(a));
-                            q.push(PendingRay{hit.posXZ, d, kCols[k], std::min(ray.power * 0.74f * gain, 280.0f), ray.width * 0.88f, ray.depth + 1, hit.id});
+                            q.push(PendingRay{hit.posXZ, d, kCols[k], std::min(ray.power * 0.74f * gain, 280.0f), outW, ray.depth + 1, hit.id, nextMask});
                         }
                     }
+                } else if (ray.spectrum == SpecYellow || ray.spectrum == SpecMagenta || ray.spectrum == SpecCyan) {
+                    // Split 2-bit composite beams into their two primary wavelengths!
+                    uint8_t cA = (ray.spectrum == SpecCyan) ? SpecGreen : SpecRed;
+                    uint8_t cB = (ray.spectrum == SpecYellow) ? SpecGreen : SpecBlue;
+                    float spread = 0.24f * (1.0f + pathC * 0.12f);
+                    float outW = std::min(ray.width * 0.90f, 2.4f);
+                    glm::vec2 dA(std::cos(hit.yawRad - spread), std::sin(hit.yawRad - spread));
+                    glm::vec2 dB(std::cos(hit.yawRad + spread), std::sin(hit.yawRad + spread));
+                    q.push(PendingRay{hit.posXZ, dA, cA, std::min(ray.power * 0.82f * gain, 280.0f), outW, ray.depth + 1, hit.id, nextMask});
+                    q.push(PendingRay{hit.posXZ, dB, cB, std::min(ray.power * 0.82f * gain, 280.0f), outW, ray.depth + 1, hit.id, nextMask});
                 } else {
                     glm::vec2 d(std::cos(hit.yawRad), std::sin(hit.yawRad));
-                    q.push(PendingRay{hit.posXZ, d, ray.spectrum, std::min(ray.power * 1.20f * gain, 280.0f), ray.width, ray.depth + 1, hit.id});
+                    q.push(PendingRay{hit.posXZ, d, ray.spectrum, std::min(ray.power * 1.20f * gain, 280.0f), std::min(ray.width, 2.4f), ray.depth + 1, hit.id, nextMask});
                 }
             } else if (hit.kind == ConstructKind::DiffractionAmp) {
                 int halfCount = (hit.pathTier[2] >= 4) ? 3 : ((hit.pathTier[2] >= 2) ? 2 : 1);
                 float spread = 0.22f + pathC * 0.03f;
+                float outW = std::min(ray.width * 1.08f, 2.4f);
                 for (int k = -halfCount; k <= halfCount; ++k) {
                     float a = hit.yawRad + static_cast<float>(k) * spread;
                     glm::vec2 d(std::cos(a), std::sin(a));
-                    q.push(PendingRay{hit.posXZ, d, ray.spectrum, std::min(ray.power * 0.62f * gain, 280.0f), ray.width * 1.08f, ray.depth + 1, hit.id});
+                    q.push(PendingRay{hit.posXZ, d, ray.spectrum, std::min(ray.power * 0.62f * gain, 280.0f), outW, ray.depth + 1, hit.id, nextMask});
                 }
             } else if (hit.kind == ConstructKind::PhotoCollector) {
                 if (hit.pathTier[2] >= 1) {
                     float passScale = 0.55f + static_cast<float>(hit.pathTier[2]) * 0.10f;
-                    q.push(PendingRay{hit.posXZ, ray.dir, ray.spectrum, std::min(ray.power * passScale, 280.0f), ray.width * 0.80f, ray.depth + 1, hit.id});
+                    q.push(PendingRay{hit.posXZ, ray.dir, ray.spectrum, std::min(ray.power * passScale, 280.0f), std::min(ray.width * 0.80f, 2.4f), ray.depth + 1, hit.id, nextMask});
                 }
             } else if (hit.kind == ConstructKind::FresnelCondenser) {
                 // Handled in multi-pass recombination loop below once incoming beams accumulate!
@@ -356,19 +384,29 @@ void OpticalSolver::Solve(
 
     traceQueue();
 
-    // Multi-Pass Recombination for Chained Fresnel Condensers (up to 4 chained stages!)
+    // Multi-Pass Recombination for Chained Fresnel Condensers (supports upstream condenser merging cleanly!)
     for (int pass = 0; pass < 4; ++pass) {
         bool firedAny = false;
         for (size_t i = 0; i < constructs.size(); ++i) {
             auto& c = constructs[i];
-            if (c.kind == ConstructKind::FresnelCondenser && c.incomingPower > 0.5f && !condenserFired[i]) {
-                condenserFired[i] = true;
-                firedAny = true;
-                glm::vec2 d(std::cos(c.yawRad), std::sin(c.yawRad));
-                float amp = (1.55f + static_cast<float>(c.pathTier[0]) * 0.42f) * c.auraPowerMult;
-                float w = std::min(1.10f + static_cast<float>(c.pathTier[2]) * 0.18f, 2.5f);
-                q.push(PendingRay{c.posXZ, d, c.incomingMask, std::min(c.incomingPower * amp, 320.0f), w, std::min(pass + 1, kMaxBounceDepth - 1), c.id});
+            if (c.kind != ConstructKind::FresnelCondenser || c.incomingPower <= 0.5f) continue;
+            bool powerGrew = (c.incomingPower > condenserFiredPower[i] + 0.5f) || (c.incomingMask != condenserFiredMask[i]);
+            if (!powerGrew) continue;
+            // Remove previous weaker segment emitted by this condenser if upstream power arrived in a later pass
+            if (condenserFiredPower[i] > 0.0f) {
+                outBeams.erase(
+                    std::remove_if(outBeams.begin(), outBeams.end(),
+                        [&](const BeamSegment& bs) { return bs.sourceConstructId == c.id; }),
+                    outBeams.end());
             }
+            condenserFiredPower[i] = c.incomingPower;
+            condenserFiredMask[i] = c.incomingMask;
+            firedAny = true;
+            glm::vec2 d(std::cos(c.yawRad), std::sin(c.yawRad));
+            float amp = (1.55f + static_cast<float>(c.pathTier[0]) * 0.42f) * c.auraPowerMult;
+            float w = std::min(1.10f + static_cast<float>(c.pathTier[2]) * 0.18f, 2.5f);
+            uint64_t selfBit = (i < 64u) ? (1ULL << i) : 0ULL;
+            q.push(PendingRay{c.posXZ, d, c.incomingMask, std::min(c.incomingPower * amp, 320.0f), w, std::min(pass + 1, kMaxBounceDepth - 1), c.id, selfBit});
         }
         if (!firedAny) break;
         traceQueue();
@@ -383,14 +421,16 @@ void OpticalSolver::Solve(
 
             uint8_t sa = a.spectrum & 7u;
             uint8_t sb = b.spectrum & 7u;
-            if (sa == sb) continue;
+            if (sa == SpecNone || sb == SpecNone || sa == sb) continue;
             if (sa == SpecWhite && sb == SpecWhite) continue;
 
             int reactKind = -1;
             if (sa == SpecWhite || sb == SpecWhite) {
-                // White + Primary/Composite produces distinct Alchemy (Magenta has R+B -> Thermal-Shock!)
+                // White + Primary/Composite produces distinct Alchemy (Cyan G|B -> Cryo Shatter, Magenta R|B -> Thermal-Shock!)
                 uint8_t prim = (sa == SpecWhite) ? sb : sa;
-                if ((prim & SpecRed) && (prim & SpecBlue)) reactKind = 0;        // White + Magenta -> Thermal-Shock
+                if (prim == SpecCyan) reactKind = 2;                             // White + Cyan (G+B) -> Cryo Shatter
+                else if (prim == SpecYellow) reactKind = 1;                      // White + Yellow (R+G) -> Harmonic Melt
+                else if ((prim & SpecRed) && (prim & SpecBlue)) reactKind = 0;   // White + Magenta -> Thermal-Shock
                 else if ((prim & SpecBlue) && !(prim & SpecRed)) reactKind = 0;  // White + Blue -> Thermal-Shock
                 else if ((prim & SpecRed) && !(prim & SpecBlue)) reactKind = 1;  // White + Red -> Harmonic Melt
                 else reactKind = 2;                                              // White + Green -> Cryo Shatter
@@ -406,16 +446,31 @@ void OpticalSolver::Solve(
 
             glm::vec2 hitPt(0.0f);
             if (SegmentIntersect2D(a.startXZ, a.endXZ, b.startXZ, b.endXZ, hitPt)) {
+                const float rPower = (a.power + b.power) * 0.65f;
                 bool duplicate = false;
-                for (const auto& ex : outReactions) {
+                for (auto& ex : outReactions) {
                     if (ex.kind == reactKind && glm::length(ex.posXZ - hitPt) < 2.5f) {
+                        if (rPower > ex.power) {
+                            ex.power = rPower;
+                            ex.sourceA = a.sourceConstructId;
+                            ex.sourceB = b.sourceConstructId;
+                        }
                         duplicate = true;
                         break;
                     }
                 }
                 if (duplicate) continue;
-                outReactions.push_back(BeamReaction{hitPt, reactKind, (a.power + b.power) * 0.65f});
-                if (outReactions.size() >= 24) return;
+                BeamReaction cand{hitPt, reactKind, rPower, a.sourceConstructId, b.sourceConstructId};
+                if (outReactions.size() < 24u) {
+                    outReactions.push_back(cand);
+                } else {
+                    // Preserve strongest 24 reactions so late Fresnel Condenser beams are never starved!
+                    auto minIt = std::min_element(outReactions.begin(), outReactions.end(),
+                        [](const BeamReaction& lhs, const BeamReaction& rhs) { return lhs.power < rhs.power; });
+                    if (minIt != outReactions.end() && cand.power > minIt->power) {
+                        *minIt = cand;
+                    }
+                }
             }
         }
     }

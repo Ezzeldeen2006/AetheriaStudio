@@ -10,10 +10,14 @@ namespace primordia::hub {
 
 struct ProfileStats {
     int primordiaStars = 0;
-    int helioBestWave = 1;
+    int helioBestWave = 0;
     int helioBossesDefeated = 0;
     int helioHighScore = 0;
     int savedGraphicsQuality = -1; // -1 = auto-detect from GPU, 0=Low, 1=Medium, 2=High, 3=Ultra
+    bool hasSavedAudio = false;
+    bool savedAudioMuted = false;
+    float savedMasterVolume = 0.72f;
+    float savedMusicVolume = 0.55f;
 };
 
 struct HubActions {
@@ -71,6 +75,7 @@ private:
     int activeTab_ = 0;        // 0=War Room, 1=Campaigns, 2=Hangar 3D, 3=Story Archive, 4=Sandbox & Dev
     int highlightedExp_ = 1;   // 1=PRIMORDIA (Act I default), 0=HELIOCLAST (Act II)
     int selectedLogIdx_ = 0;
+    bool archiveUnlockAll_ = false;
 };
 
 } // namespace primordia::hub

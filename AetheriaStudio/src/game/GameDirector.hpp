@@ -69,17 +69,25 @@ struct DirectorTickOutput {
     bool impactTrauma = false;
     int disasterTriggeredKind = -1; // 0=Eruption, 1=Tsunami, 2=Wildfire, 3=Rain
     std::string disasterTriggeredLabel;
+    int disasterTelegraphKind = -1; // 0=Eruption, 1=Tsunami, 2=Wildfire, 3=Rain (fired 6s BEFORE impact!)
+    int disasterTelegraphEdge = 3;
+    std::string disasterTelegraphLabel;
 };
 
 // Orchestrates active level state, scheduled disaster timeline, 5 Totem Power charges,
 // living Villager/Shaman rituals, multi-village HP, Sandbox mode, and star tracking.
 class GameDirector {
 public:
-    void Initialize(bool startInMenu);
+    void Initialize(bool startInMenu, bool persistProgress = true);
 
     void StartLevel(const std::string& levelId, RenderConfig& renderCfg);
     void StartLevelByIndex(size_t idx, RenderConfig& renderCfg);
     void StartSandbox(sim::IslandArchetype archetype, uint64_t seed, RenderConfig& renderCfg);
+    void StartTimedEruption(float rate, float durationSec, RenderConfig& renderCfg) noexcept {
+        activeEruptionRate_ = rate;
+        eruptionTimer_ = std::max(eruptionTimer_, durationSec);
+        renderCfg.eruptionRate = rate;
+    }
     void RestartCurrentLevel(RenderConfig& renderCfg);
     void ReturnToMenu() noexcept { mode_ = GameMode::MainMenu; sandboxMode_ = false; }
     void TogglePause() noexcept;
@@ -96,7 +104,8 @@ public:
         const rhi::SimProbesGPU& probes,
         uint32_t vegCells,
         bool allowWinLose = true,
-        uint32_t obsidianCells = 0u);
+        uint32_t obsidianCells = 0u,
+        bool metricsValid = true);
 
     GameMode Mode() const noexcept { return mode_; }
     void SetMode(GameMode m) noexcept { mode_ = m; }
@@ -117,6 +126,7 @@ public:
         jellifyDurationScale_ = jellifyDurScale;
         repairRateScale_ = repairScale;
     }
+    float JellifyDurationSec() const noexcept { return 12.0f * jellifyDurationScale_; }
     int EarnedStarsForLevel(size_t idx) const noexcept { return (idx < bestStars_.size()) ? bestStars_[idx] : 0; }
     int TotalEarnedStars() const noexcept;
     bool IsSandbox() const noexcept { return sandboxMode_; }
@@ -179,6 +189,8 @@ private:
 
     GameMode mode_ = GameMode::Playing;
     bool sandboxMode_ = false;
+    bool persistProgress_ = true;
+    bool initialLinkChecked_ = false;
     ObjectiveStatus obj_{};
     TutorialProgress tutorial_{};
     std::array<int, 5> powerCharges_{2, 2, 2, 1, 1};

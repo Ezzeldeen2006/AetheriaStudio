@@ -83,7 +83,7 @@ void main() {
             rp.posLife    = vec4(wxz.x, max(h + w, seaLevel) + 28.0 + rndR * 12.0, wxz.y, 1.25);
             rp.velMaxLife = vec4(-2.5, -24.0, 1.5, 1.25);
             rp.colorSize  = vec4(0.62, 1.65, 2.35, 0.34);
-            rp.typeDrag   = vec4(3.0, 0.15, -4.0, rndR);
+            rp.typeDrag   = vec4(3.0, 0.15, 4.0, rndR);
             uParticles[slot] = rp;
         }
     }
@@ -105,7 +105,7 @@ void main() {
                 sp.posLife    = vec4(wxz.x, h + w + 0.35, wxz.y, 0.48 + rnd * 0.28);
                 sp.velMaxLife = vec4((rnd - 0.5) * 4.5, 4.2 + rnd * 4.5, (fract(rnd * 13.7) - 0.5) * 4.5, 0.80);
                 sp.colorSize  = vec4(0.92, 0.97, 1.0, 0.14 + rnd * 0.16);
-                sp.typeDrag   = vec4(2.0, 0.45, -10.5, rnd); // kind=2 -> fine crest spray!
+                sp.typeDrag   = vec4(2.0, 0.45, 10.5, rnd); // kind=2 -> fine crest spray arcing under gravity!
                 uParticles[slot] = sp;
             }
         }

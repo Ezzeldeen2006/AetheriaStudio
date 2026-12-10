@@ -1282,6 +1282,96 @@ HudActions GameHUD::Draw(
     }
 
     // =========================================================================
+    // 1B. STRICT MODAL EXCLUSIVITY: PAUSE / VICTORY / DEFEAT ISOLATED FROM HUD
+    // =========================================================================
+    if (mode == GameMode::Paused || mode == GameMode::Victory || mode == GameMode::Defeat) {
+        const auto& lv = director.ActiveLevel();
+        const auto& obj = director.Objectives();
+        const float mW = 470.0f;
+        const float mH = 290.0f;
+        ImVec2 mp0((sw - mW) * 0.5f, (sh - mH) * 0.5f);
+        ImVec2 mp1(mp0.x + mW, mp0.y + mH);
+        ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(sw, sh), ImGuiCond_Always);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        ImGui::SetNextWindowBgAlpha(0.0f);
+        if (ImGui::Begin("##EndModal", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoNavInputs | ImGuiWindowFlags_NoNavFocus)) {
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(sw, sh), IM_COL32(4, 6, 12, 152));
+            ImU32 acc = (mode == GameMode::Victory) ? pal::VerdantEmerald
+                      : ((mode == GameMode::Defeat) ? pal::DangerCrimson : pal::BronzeBright);
+            DrawSculptedPanel(dl, mp0, mp1, acc, 12.0f, 246);
+
+            if (mode == GameMode::Victory) {
+                const bool isLastIsland = (director.ActiveLevelIndex() + 1 >= director.AllLevels().size());
+                const bool isAct1Finale = (director.ActiveLevel().id == "L05");
+                const char* vicHdr = isLastIsland ? "VERIDIA SAVED! CAMPAIGN COMPLETE!"
+                                   : (isAct1Finale ? "ACT I COMPLETE! SHIFT TO ORBITAL FRONT!" : "SECTOR STABILIZED!");
+                DrawFontTextCentered(dl, fonts.heading, ImVec2(sw * 0.5f, mp0.y + 32.0f),
+                                     isAct1Finale ? pal::LagoonTeal : pal::VerdantEmerald, vicHdr);
+                for (int s = 0; s < 3; ++s) {
+                    DrawVectorStar(dl, ImVec2(sw * 0.5f + static_cast<float>(s - 1) * 34.0f, mp0.y + 68.0f),
+                                   13.0f, 5.8f,
+                                   (s < obj.starsEarned) ? IM_COL32(255, 212, 68, 255) : IM_COL32(72, 76, 88, 190),
+                                   s < obj.starsEarned);
+                }
+                char stat1[64], stat2[96];
+                std::snprintf(stat1, sizeof(stat1), "Outpost HP: %.0f%%   |   Biosphere: %.0f%%", obj.villageHp, obj.vegetationPct);
+                if (isAct1Finale) {
+                    std::snprintf(stat2, sizeof(stat2), "A.E.G.I.S. is firing from orbit! Switch to LUX-7 in HELIOCLAST (Act II)!");
+                } else {
+                    std::snprintf(stat2, sizeof(stat2), "Terra-Relays Online: %d / %d   |   Feats: %d",
+                                  director.Villagers().AwakenedTotemCount(), director.Villagers().TotalTotemCount(), director.EngineeringFeats());
+                }
+                DrawFontTextCentered(dl, fonts.body, ImVec2(sw * 0.5f, mp0.y + 114.0f), pal::IvoryText, stat1);
+                DrawFontTextCentered(dl, fonts.small, ImVec2(sw * 0.5f, mp0.y + 140.0f),
+                                     isAct1Finale ? pal::LagoonTeal : pal::MutedStone, stat2);
+
+                if (isAct1Finale) {
+                    if (DrawOrnateButton("##VicAct2", ImVec2(mp0.x + 28.0f, mp0.y + 178.0f), ImVec2(226.0f, 40.0f),
+                                         "ACT II: HELIOCLAST (ORBIT)", pal::LagoonTeal, true, fonts.body, dl)) {
+                        actions.requestShiftToAct2Helioclast = true;
+                    }
+                    if (DrawOrnateButton("##VicNext6", ImVec2(mp0.x + 264.0f, mp0.y + 178.0f), ImVec2(178.0f, 40.0f),
+                                         "STAY: SECTOR L06", pal::BronzeFrame, false, fonts.small, dl)) {
+                        actions.requestNextLevel = true;
+                    }
+                } else {
+                    if (DrawOrnateButton("##VicNext", ImVec2(mp0.x + 28.0f, mp0.y + 178.0f), ImVec2(200.0f, 40.0f),
+                                         isLastIsland ? "REPLAY CAMPAIGN" : "NEXT SECTOR", pal::BronzeBright, true, fonts.body, dl)) actions.requestNextLevel = true;
+                    if (DrawOrnateButton("##VicRep",  ImVec2(mp0.x + 242.0f, mp0.y + 178.0f), ImVec2(200.0f, 40.0f), "REPLAY", pal::BronzeFrame, false, fonts.body, dl)) actions.requestRestartLevel = true;
+                }
+                if (DrawOrnateButton("##VicMenu", ImVec2(mp0.x + 28.0f, mp0.y + 228.0f), ImVec2(200.0f, 36.0f), "MAIN MENU", pal::BronzeDim, false, fonts.small, dl)) actions.requestMainMenu = true;
+                if (DrawOrnateButton("##VicHub",  ImVec2(mp0.x + 242.0f, mp0.y + 228.0f), ImVec2(200.0f, 36.0f), "WAR ROOM (HUB)", pal::LagoonTeal, false, fonts.small, dl)) actions.requestReturnToHub = true;
+            } else if (mode == GameMode::Defeat) {
+                DrawFontTextCentered(dl, fonts.heading, ImVec2(sw * 0.5f, mp0.y + 36.0f), pal::DangerCrimson, "OUTPOSTS OVERWHELMED");
+                dl->AddLine(ImVec2(mp0.x + 32.0f, mp0.y + 64.0f), ImVec2(mp1.x - 32.0f, mp0.y + 64.0f), pal::BronzeDim, 1.0f);
+                dl->AddText(fonts.body, 0.0f, ImVec2(mp0.x + 34.0f, mp0.y + 84.0f), pal::IvoryText,
+                            "A.E.G.I.S. Purge strikes overwhelmed the colony. Forge obsidian dams early, deploy Geo-Core Tech [1-5], or trigger [6] Colony Overdrive!",
+                            nullptr, mW - 68.0f);
+                if (DrawOrnateButton("##DefRetry", ImVec2(mp0.x + 28.0f, mp0.y + 182.0f), ImVec2(414.0f, 40.0f), "RETRY SECTOR", pal::MoltenEmber, true, fonts.body, dl)) actions.requestRestartLevel = true;
+                if (DrawOrnateButton("##DefMenu",  ImVec2(mp0.x + 28.0f, mp0.y + 230.0f), ImVec2(200.0f, 36.0f), "MAIN MENU", pal::BronzeFrame, false, fonts.small, dl)) actions.requestMainMenu = true;
+                if (DrawOrnateButton("##DefHub",   ImVec2(mp0.x + 242.0f, mp0.y + 230.0f), ImVec2(200.0f, 36.0f), "WAR ROOM (HUB)", pal::LagoonTeal, false, fonts.small, dl)) actions.requestReturnToHub = true;
+            } else {
+                char pTitle[64];
+                if (director.IsSandbox()) std::snprintf(pTitle, sizeof(pTitle), "PAUSED  -  CREATIVE SANDBOX");
+                else std::snprintf(pTitle, sizeof(pTitle), "PAUSED  -  %s: %s", lv.id.c_str(), lv.name.c_str());
+                DrawFontTextCentered(dl, fonts.heading, ImVec2(sw * 0.5f, mp0.y + 34.0f), pal::BronzeBright, pTitle);
+                if (DrawOrnateButton("##PRes", ImVec2(mp0.x + 28.0f, mp0.y + 78.0f), ImVec2(200.0f, 40.0f), "RESUME [Esc]", pal::BronzeBright, true, fonts.body, dl)) actions.requestTogglePause = true;
+                if (DrawOrnateButton("##PHlp", ImVec2(mp0.x + 242.0f, mp0.y + 78.0f), ImVec2(200.0f, 40.0f), "MANUAL [H]", pal::BronzeFrame, false, fonts.body, dl)) actions.requestToggleHelp = true;
+                if (DrawOrnateButton("##PRst", ImVec2(mp0.x + 28.0f, mp0.y + 130.0f), ImVec2(200.0f, 40.0f), "RESTART", pal::BronzeFrame, false, fonts.body, dl)) actions.requestRestartLevel = true;
+                if (DrawOrnateButton("##PIns", ImVec2(mp0.x + 242.0f, mp0.y + 130.0f), ImVec2(200.0f, 40.0f), "INSPECTOR [Tab]", pal::LagoonTeal, false, fonts.body, dl)) actions.requestOpenInspector = true;
+                if (DrawOrnateButton("##PMen", ImVec2(mp0.x + 28.0f, mp0.y + 186.0f), ImVec2(200.0f, 38.0f), "MAIN MENU", pal::BronzeDim, false, fonts.small, dl)) actions.requestMainMenu = true;
+                if (DrawOrnateButton("##PHub", ImVec2(mp0.x + 242.0f, mp0.y + 186.0f), ImVec2(200.0f, 38.0f), "WAR ROOM (HUB)", pal::LagoonTeal, false, fonts.small, dl)) actions.requestReturnToHub = true;
+            }
+        }
+        ImGui::End();
+        ImGui::PopStyleVar(2);
+        return actions;
+    }
+
+    // =========================================================================
     // 2. WORLD MARKERS, FLOATING CALLOUTS & CIRCULAR ASTROLABE MINIMAP
     // =========================================================================
     DrawWorldMarkers(director, breath, renderer, camera, config, fonts, simTime, actions);
@@ -1586,29 +1676,40 @@ HudActions GameHUD::Draw(
     }
 
     // =========================================================================
-    // 5. TOP-CENTER DRAMATIC DISASTER SCROLL OR ORACLE WHISPERS
+    // 5. TOP-CENTER DRAMATIC DISASTER SCROLL OR ORACLE WHISPERS (Tsunami takes top urgency!)
     // =========================================================================
     int activeDisasterKind = 0; // 1=Eruption, 2=Tsunami, 3=Wildfire
     float imminentEta = 99.0f;
-    if (config.eruptionRate > 0.25f) {
-        activeDisasterKind = 1;
-    } else if (renderer.Fluid().IsTsunamiActive()) {
+    int imminentTsunamiEdge = renderer.Fluid().TsunamiEdge();
+    const auto* nextD = director.NextUpcomingDisaster();
+    const bool imminentTsunami = (nextD && nextD->kind == DisasterKind::Tsunami && (nextD->timeSec - obj.elapsedSec) <= 8.0f);
+    if (renderer.Fluid().IsTsunamiActive()) {
         activeDisasterKind = 2;
+        imminentTsunamiEdge = renderer.Fluid().TsunamiEdge();
+    } else if (imminentTsunami) {
+        activeDisasterKind = 2;
+        imminentEta = std::max(0.0f, nextD->timeSec - obj.elapsedSec);
+        imminentTsunamiEdge = nextD->edge;
+    } else if (config.eruptionRate > 0.25f) {
+        activeDisasterKind = 1;
     } else if (std::string(obj.activeHazard) == "WILDFIRE!") {
         activeDisasterKind = 3;
-    } else if (const auto* nextD = director.NextUpcomingDisaster()) {
+    } else if (nextD) {
         imminentEta = std::max(0.0f, nextD->timeSec - obj.elapsedSec);
         if (imminentEta <= 8.0f) {
             if (nextD->kind == DisasterKind::Eruption) activeDisasterKind = 1;
-            else if (nextD->kind == DisasterKind::Tsunami) activeDisasterKind = 2;
+            else if (nextD->kind == DisasterKind::Tsunami) { activeDisasterKind = 2; imminentTsunamiEdge = nextD->edge; }
             else if (nextD->kind == DisasterKind::Wildfire) activeDisasterKind = 3;
         }
     }
 
+    const float baseBannerY = onboardingVisible ? 144.0f : 54.0f;
+    float nextBannerY = baseBannerY;
     if (activeDisasterKind > 0 && mode == GameMode::Playing) {
         const float dW = std::min(530.0f, sw - (compact ? 24.0f : 560.0f));
         const float dH = 58.0f;
-        const float dTopY = onboardingVisible ? 144.0f : 54.0f;
+        const float dTopY = baseBannerY;
+        nextBannerY = dTopY + dH + 6.0f;
         ImVec2 dP0(sw * 0.5f - dW * 0.5f, dTopY);
         ImVec2 dP1(dP0.x + dW, dP0.y + dH);
         ImGui::SetNextWindowPos(dP0, ImGuiCond_Always);
@@ -1634,9 +1735,9 @@ HudActions GameHUD::Draw(
                 sub = "STOP IT: Pour Ocean Water [LMB->RMB]  OR  Cast [1] Petrify on lava";
                 fBtn = "Focus Volcano";
             } else if (activeDisasterKind == 2) {
-                const char* coast = EdgeDirectionName(renderer.Fluid().TsunamiEdge());
+                const char* coast = EdgeDirectionName(imminentTsunamiEdge);
                 if (renderer.Fluid().IsTsunamiActive()) std::snprintf(head, sizeof(head), "TSUNAMI FROM %s!", coast);
-                else std::snprintf(head, sizeof(head), "TSUNAMI IN %.0fs!  Watch the coast", imminentEta);
+                else std::snprintf(head, sizeof(head), "%s TSUNAMI IN %.0fs!  Watch the coast", coast, imminentEta);
                 sub = "STOP IT: Cast [4] Cryo-Lock  OR  Raise [3] Uplift / Sand wall";
                 fBtn = "Focus Coast";
             } else {
@@ -1661,19 +1762,20 @@ HudActions GameHUD::Draw(
             ImDrawList* dl = ImGui::GetBackgroundDrawList();
             ImVec2 tsz = CalcFontSize(fonts.small, w.text.c_str());
             float pw = std::min(tsz.x + 36.0f, sw - 40.0f);
-            ImVec2 wp0(sw * 0.5f - pw * 0.5f, 56.0f);
+            ImVec2 wp0(sw * 0.5f - pw * 0.5f, baseBannerY + 2.0f);
             ImVec2 wp1(wp0.x + pw, wp0.y + 28.0f);
+            nextBannerY = wp1.y + 6.0f;
             ImU32 wCol = (w.kind == 1) ? pal::MoltenEmber : ((w.kind == 2) ? pal::LagoonTeal : ((w.kind == 3) ? pal::VerdantEmerald : pal::BronzeBright));
             DrawSculptedPanel(dl, wp0, wp1, WithAlpha(wCol, a255), 6.0f, (a255 * 210) / 255);
             DrawFontTextCentered(dl, fonts.small, ImVec2(sw * 0.5f, wp0.y + 14.0f), WithAlpha(pal::IvoryText, a255), w.text.c_str());
         }
     }
 
-    // Subtle Simulation Paused banner stacked cleanly below DisasterScroll / Whispers
+    // Subtle Simulation Paused banner stacked cleanly below Onboarding / DisasterScroll / Whispers
     if (timeStep.IsPaused() && mode == GameMode::Playing) {
         ImDrawList* bg = ImGui::GetBackgroundDrawList();
         const float pw = 310.0f;
-        const float pauseY = (activeDisasterKind > 0) ? 116.0f : (!director.Whispers().empty() ? 90.0f : 54.0f);
+        const float pauseY = nextBannerY;
         ImVec2 pp0(sw * 0.5f - pw * 0.5f, pauseY);
         ImVec2 pp1(pp0.x + pw, pp0.y + 26.0f);
         DrawSculptedPanel(bg, pp0, pp1, pal::BronzeBright, 6.0f, 232);
@@ -1779,11 +1881,15 @@ HudActions GameHUD::Draw(
                 pal::LagoonTeal,
                 pal::MoltenEmber
             };
+            char cryoTip[128];
+            std::snprintf(cryoTip, sizeof(cryoTip),
+                "[4] Cryo-Lock: Instant cast - cancels tsunamis, relieves coastal floods & freezes the sea solid for %.0fs!",
+                director.JellifyDurationSec());
             const char* pTips[5] = {
                 "[1] Petrify: Click then click over molten lava to freeze it into Obsidian!",
                 "[2] Rainstorm: Click then click over fire to quench wildfires & bloom greenery!",
                 "[3] Uplift: Click then click on coast/valley to raise a permanent basalt seawall!",
-                "[4] Cryo-Lock: Instant cast - cancels tsunamis, relieves coastal floods & freezes the sea solid for 12s!",
+                cryoTip,
                 "[5] Meteor: Click then click to shatter obsidian dams & carve craters!"
             };
             const float dev = director.Devotion();
@@ -1941,6 +2047,9 @@ HudActions GameHUD::Draw(
             if (!kaiTipsMuted_) {
                 kaiPopupOpen_ = true;
                 kaiPopupAge_ = 0.0f;
+                kaiHasUnread_ = false;
+            } else {
+                kaiHasUnread_ = true;
             }
         }
         kaiPopupAge_ += static_cast<float>(timeStep.LastRawDt());
@@ -1968,6 +2077,7 @@ HudActions GameHUD::Draw(
                     kaiPopupOpen_ = !kaiPopupOpen_;
                     kaiPopupAge_ = 0.0f;
                     kaiTipsMuted_ = false;
+                    kaiHasUnread_ = false;
                 }
                 bool hov = ImGui::IsItemHovered();
                 dl->AddCircleFilled(c, 27.0f, IM_COL32(14, 24, 20, 242), 28);
@@ -1977,7 +2087,7 @@ HudActions GameHUD::Draw(
                 dl->AddCircleFilled(ImVec2(c.x - 4.0f, c.y - 1.0f), 2.3f, IM_COL32(12, 22, 16, 255));
                 dl->AddCircleFilled(ImVec2(c.x + 4.0f, c.y - 1.0f), 2.3f, IM_COL32(12, 22, 16, 255));
                 DrawFontTextCentered(dl, fonts.small, ImVec2(c.x, bp0.y + 56.0f), pal::IvoryText, "KAI");
-                if (!kaiPopupOpen_) {
+                if (!kaiPopupOpen_ && kaiHasUnread_) {
                     dl->AddCircleFilled(ImVec2(c.x + 19.0f, c.y - 19.0f), 5.5f, pal::BronzeBright);
                 }
             }
@@ -1985,14 +2095,14 @@ HudActions GameHUD::Draw(
             ImGui::PopStyleVar(2);
         }
 
-        // Sleek Compact KAI Toast anchored cleanly at Bottom-Left above KAI badge (NEVER overlaps Altar Dock or Armed Prompt!)
-        if (kaiPopupOpen_) {
+        // Sleek Compact KAI Toast anchored cleanly at Bottom-Left (lifts above Armed Prompt at narrow widths!)
+        if (kaiPopupOpen_ && viewState.armedPowerSlot < 0) {
             float slide = std::min(1.0f, kaiPopupAge_ / 0.24f);
             float ease = 1.0f - (1.0f - slide) * (1.0f - slide);
             float xOff = (1.0f - ease) * -26.0f;
 
             const float kw = std::min(392.0f, sw * 0.34f), kh = 96.0f;
-            ImVec2 kp0(16.0f + xOff, sh - 224.0f);
+            ImVec2 kp0(16.0f + xOff, sh - 242.0f);
             ImVec2 kp1(kp0.x + kw, kp0.y + kh);
             ImGui::SetNextWindowPos(kp0, ImGuiCond_Always);
             ImGui::SetNextWindowSize(ImVec2(kw, kh), ImGuiCond_Always);
@@ -2020,103 +2130,17 @@ HudActions GameHUD::Draw(
 
                 if (DrawOrnateButton("##KaiGotIt", ImVec2(kp1.x - 78.0f, kp1.y - 34.0f), ImVec2(68.0f, 24.0f), "OK", pal::VerdantEmerald, true, fonts.small, dl)) {
                     kaiPopupOpen_ = false;
+                    kaiHasUnread_ = false;
                 }
                 if (DrawOrnateButton("##KaiMute", ImVec2(kp1.x - 78.0f, kp0.y + 10.0f), ImVec2(68.0f, 22.0f), "Mute", pal::BronzeDim, false, fonts.small, dl)) {
                     kaiTipsMuted_ = true;
                     kaiPopupOpen_ = false;
+                    kaiHasUnread_ = false;
                 }
             }
             ImGui::End();
             ImGui::PopStyleVar(2);
         }
-    }
-
-    // =========================================================================
-    // 7. FRAMELESS SCULPTED PAUSE / VICTORY / DEFEAT PLAQUES (SINGLE FULLSCREEN HOST — ZERO SCRIM Z-ORDER LOCK!)
-    // =========================================================================
-    if (mode == GameMode::Paused || mode == GameMode::Victory || mode == GameMode::Defeat) {
-        const float mW = 470.0f;
-        const float mH = 290.0f;
-        ImVec2 mp0((sw - mW) * 0.5f, (sh - mH) * 0.5f);
-        ImVec2 mp1(mp0.x + mW, mp0.y + mH);
-        ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
-        ImGui::SetNextWindowSize(ImVec2(sw, sh), ImGuiCond_Always);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-        ImGui::SetNextWindowBgAlpha(0.0f);
-        if (ImGui::Begin("##EndModal", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoNavInputs | ImGuiWindowFlags_NoNavFocus)) {
-            ImDrawList* dl = ImGui::GetWindowDrawList();
-            // Paint dark modal scrim inside the SAME window behind the plaque so it can NEVER cover or block the buttons!
-            dl->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(sw, sh), IM_COL32(4, 6, 12, 138));
-            ImU32 acc = (mode == GameMode::Victory) ? pal::VerdantEmerald
-                      : ((mode == GameMode::Defeat) ? pal::DangerCrimson : pal::BronzeBright);
-            DrawSculptedPanel(dl, mp0, mp1, acc, 12.0f, 246);
-
-            if (mode == GameMode::Victory) {
-                const bool isLastIsland = (director.ActiveLevelIndex() + 1 >= director.AllLevels().size());
-                const bool isAct1Finale = (director.ActiveLevel().id == "L05");
-                const char* vicHdr = isLastIsland ? "VERIDIA SAVED! CAMPAIGN COMPLETE!"
-                                   : (isAct1Finale ? "ACT I COMPLETE! SHIFT TO ORBITAL FRONT!" : "SECTOR STABILIZED!");
-                DrawFontTextCentered(dl, fonts.heading, ImVec2(sw * 0.5f, mp0.y + 32.0f),
-                                     isAct1Finale ? pal::LagoonTeal : pal::VerdantEmerald, vicHdr);
-                for (int s = 0; s < 3; ++s) {
-                    DrawVectorStar(dl, ImVec2(sw * 0.5f + static_cast<float>(s - 1) * 34.0f, mp0.y + 68.0f),
-                                   13.0f, 5.8f,
-                                   (s < obj.starsEarned) ? IM_COL32(255, 212, 68, 255) : IM_COL32(72, 76, 88, 190),
-                                   s < obj.starsEarned);
-                }
-                char stat1[64], stat2[96];
-                std::snprintf(stat1, sizeof(stat1), "Outpost HP: %.0f%%   |   Biosphere: %.0f%%", obj.villageHp, obj.vegetationPct);
-                if (isAct1Finale) {
-                    std::snprintf(stat2, sizeof(stat2), "A.E.G.I.S. is firing from orbit! Switch to LUX-7 in HELIOCLAST (Act II)!");
-                } else {
-                    std::snprintf(stat2, sizeof(stat2), "Terra-Relays Online: %d / %d   |   Feats: %d",
-                                  director.Villagers().AwakenedTotemCount(), director.Villagers().TotalTotemCount(), director.EngineeringFeats());
-                }
-                DrawFontTextCentered(dl, fonts.body, ImVec2(sw * 0.5f, mp0.y + 114.0f), pal::IvoryText, stat1);
-                DrawFontTextCentered(dl, fonts.small, ImVec2(sw * 0.5f, mp0.y + 140.0f),
-                                     isAct1Finale ? pal::LagoonTeal : pal::MutedStone, stat2);
-
-                if (isAct1Finale) {
-                    if (DrawOrnateButton("##VicAct2", ImVec2(mp0.x + 28.0f, mp0.y + 178.0f), ImVec2(226.0f, 40.0f),
-                                         "ACT II: HELIOCLAST (ORBIT)", pal::LagoonTeal, true, fonts.body, dl)) {
-                        actions.requestShiftToAct2Helioclast = true;
-                    }
-                    if (DrawOrnateButton("##VicNext6", ImVec2(mp0.x + 264.0f, mp0.y + 178.0f), ImVec2(178.0f, 40.0f),
-                                         "STAY: SECTOR L06", pal::BronzeFrame, false, fonts.small, dl)) {
-                        actions.requestNextLevel = true;
-                    }
-                } else {
-                    if (DrawOrnateButton("##VicNext", ImVec2(mp0.x + 28.0f, mp0.y + 178.0f), ImVec2(200.0f, 40.0f),
-                                         isLastIsland ? "REPLAY CAMPAIGN" : "NEXT SECTOR", pal::BronzeBright, true, fonts.body, dl)) actions.requestNextLevel = true;
-                    if (DrawOrnateButton("##VicRep",  ImVec2(mp0.x + 242.0f, mp0.y + 178.0f), ImVec2(200.0f, 40.0f), "REPLAY", pal::BronzeFrame, false, fonts.body, dl)) actions.requestRestartLevel = true;
-                }
-                if (DrawOrnateButton("##VicMenu", ImVec2(mp0.x + 28.0f, mp0.y + 228.0f), ImVec2(200.0f, 36.0f), "MAIN MENU", pal::BronzeDim, false, fonts.small, dl)) actions.requestMainMenu = true;
-                if (DrawOrnateButton("##VicHub",  ImVec2(mp0.x + 242.0f, mp0.y + 228.0f), ImVec2(200.0f, 36.0f), "WAR ROOM (HUB)", pal::LagoonTeal, false, fonts.small, dl)) actions.requestReturnToHub = true;
-            } else if (mode == GameMode::Defeat) {
-                DrawFontTextCentered(dl, fonts.heading, ImVec2(sw * 0.5f, mp0.y + 36.0f), pal::DangerCrimson, "OUTPOSTS OVERWHELMED");
-                dl->AddLine(ImVec2(mp0.x + 32.0f, mp0.y + 64.0f), ImVec2(mp1.x - 32.0f, mp0.y + 64.0f), pal::BronzeDim, 1.0f);
-                dl->AddText(fonts.body, 0.0f, ImVec2(mp0.x + 34.0f, mp0.y + 84.0f), pal::IvoryText,
-                            "A.E.G.I.S. Purge strikes overwhelmed the colony. Forge obsidian dams early, deploy Geo-Core Tech [1-5], or trigger [6] Colony Overdrive!",
-                            nullptr, mW - 68.0f);
-                if (DrawOrnateButton("##DefRetry", ImVec2(mp0.x + 28.0f, mp0.y + 182.0f), ImVec2(414.0f, 40.0f), "RETRY SECTOR", pal::MoltenEmber, true, fonts.body, dl)) actions.requestRestartLevel = true;
-                if (DrawOrnateButton("##DefMenu",  ImVec2(mp0.x + 28.0f, mp0.y + 230.0f), ImVec2(200.0f, 36.0f), "MAIN MENU", pal::BronzeFrame, false, fonts.small, dl)) actions.requestMainMenu = true;
-                if (DrawOrnateButton("##DefHub",   ImVec2(mp0.x + 242.0f, mp0.y + 230.0f), ImVec2(200.0f, 36.0f), "WAR ROOM (HUB)", pal::LagoonTeal, false, fonts.small, dl)) actions.requestReturnToHub = true;
-            } else {
-                char pTitle[64];
-                if (director.IsSandbox()) std::snprintf(pTitle, sizeof(pTitle), "PAUSED  -  CREATIVE SANDBOX");
-                else std::snprintf(pTitle, sizeof(pTitle), "PAUSED  -  %s: %s", lv.id.c_str(), lv.name.c_str());
-                DrawFontTextCentered(dl, fonts.heading, ImVec2(sw * 0.5f, mp0.y + 34.0f), pal::BronzeBright, pTitle);
-                if (DrawOrnateButton("##PRes", ImVec2(mp0.x + 28.0f, mp0.y + 78.0f), ImVec2(200.0f, 40.0f), "RESUME [Esc]", pal::BronzeBright, true, fonts.body, dl)) actions.requestTogglePause = true;
-                if (DrawOrnateButton("##PHlp", ImVec2(mp0.x + 242.0f, mp0.y + 78.0f), ImVec2(200.0f, 40.0f), "MANUAL [H]", pal::BronzeFrame, false, fonts.body, dl)) actions.requestToggleHelp = true;
-                if (DrawOrnateButton("##PRst", ImVec2(mp0.x + 28.0f, mp0.y + 130.0f), ImVec2(200.0f, 40.0f), "RESTART", pal::BronzeFrame, false, fonts.body, dl)) actions.requestRestartLevel = true;
-                if (DrawOrnateButton("##PIns", ImVec2(mp0.x + 242.0f, mp0.y + 130.0f), ImVec2(200.0f, 40.0f), "INSPECTOR [Tab]", pal::LagoonTeal, false, fonts.body, dl)) actions.requestOpenInspector = true;
-                if (DrawOrnateButton("##PMen", ImVec2(mp0.x + 28.0f, mp0.y + 186.0f), ImVec2(200.0f, 38.0f), "MAIN MENU", pal::BronzeDim, false, fonts.small, dl)) actions.requestMainMenu = true;
-                if (DrawOrnateButton("##PHub", ImVec2(mp0.x + 242.0f, mp0.y + 186.0f), ImVec2(200.0f, 38.0f), "WAR ROOM (HUB)", pal::LagoonTeal, false, fonts.small, dl)) actions.requestReturnToHub = true;
-            }
-        }
-        ImGui::End();
-        ImGui::PopStyleVar(2);
     }
 
     return actions;

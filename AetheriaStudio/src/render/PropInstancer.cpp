@@ -110,17 +110,21 @@ void PropInstancer::BuildFromIsland(const sim::IslandHeightfield& hf) {
         inst.model = m;
         inst.boundsSphere = glm::vec4(center, radius);
         inst.colorParams = glm::vec4(1.0f, 1.0f, 1.0f, (f.kind == 2u) ? 0.78f : 0.62f);
-        inst.meta = glm::uvec4(f.kind, 100u + static_cast<uint32_t>(gpuInstances.size()), (f.kind < 2u) ? 1u : 0u, 0u);
+        inst.meta = glm::uvec4(f.kind, 1000u + static_cast<uint32_t>(gpuInstances.size()), (f.kind < 2u) ? 1u : 0u, 0u);
         gpuInstances.push_back(inst);
     }
 
     totalInstances_ = static_cast<uint32_t>(gpuInstances.size());
     lastVisibleCount_ = totalInstances_;
 
-    // Upload immutable GPU-resident instance buffer cleanly (avoids ClearBuffer + SubData VIDEO->HOST driver warning)
+    // Upload immutable GPU-resident instance buffer cleanly (mark unused slots boundsSphere.w = -1 so GPU cull skips them!)
     std::vector<rhi::InstanceDataGPU> padded(kMaxTotalInstances);
-    for (size_t i = 0; i < gpuInstances.size(); ++i) {
-        padded[i] = gpuInstances[i];
+    for (size_t i = 0; i < padded.size(); ++i) {
+        if (i < gpuInstances.size()) {
+            padded[i] = gpuInstances[i];
+        } else {
+            padded[i].boundsSphere = glm::vec4(0.0f, 0.0f, 0.0f, -1.0f);
+        }
     }
     ssboInstances_.Reset();
     ssboInstances_.Create("SSBO_MDI_Instances");

@@ -90,6 +90,42 @@ DebugViewMode App::ParseDebugView(const std::string& name) {
     return DebugViewMode::FinalLit;
 }
 
+void App::ShutdownAll() {
+    cutsceneUi_.Shutdown();
+    recorder_.StopRecording();
+    audio_.Shutdown();
+    inspector_.Shutdown();
+    helioRenderer_.Shutdown();
+    renderer_.Shutdown();
+    profiler_.Shutdown();
+    shaders_.Shutdown();
+    glContext_.Shutdown();
+}
+
+void App::ClearInteractiveDragState() noexcept {
+    orbiting_ = false;
+    rmbWasDown_ = false;
+    rmbStartedEmpty_ = false;
+    wantInhale_ = false;
+    wantExhale_ = false;
+    leftShiftWasDown_ = false;
+    helioDraggingConstructId_ = -1;
+    helioDraggingAim_ = false;
+    helioDragExceededDeadzone_ = false;
+    helioRmbCancelActive_ = false;
+    pendingScroll_ = 0.0;
+}
+
+story::CutsceneAudioState App::BuildCutsceneAudioState() const noexcept {
+    story::CutsceneAudioState st;
+    st.audioEnabled = audio_.IsRunning() && !isHeadless_;
+    st.voicePlaying = audio_.IsVoicePlaying();
+    st.voiceLevel = audio_.VoiceLevel();
+    st.voiceProgress = audio_.VoiceProgress();
+    st.voiceDurationSec = audio_.VoiceDurationSec();
+    return st;
+}
+
 void App::ResetTransientSessionState() {
     timeStep_.SetPaused(false);
     timeStep_.SetTimeScale(1.0f);
@@ -104,25 +140,16 @@ void App::ResetTransientSessionState() {
     pendingPowerSlot_ = -1;
     pendingBlessing_ = 0;
     helioPlacementKind_ = -1;
-    helioDraggingConstructId_ = -1;
-    helioDraggingAim_ = false;
-    helioDragExceededDeadzone_ = false;
+    ClearInteractiveDragState();
     helioLmbWasDown_ = false;
-    helioRmbCancelActive_ = false;
     helioPendingFlare_ = false;
     helioPendingNova_ = false;
     helioPendingOrbital_ = false;
+    helioPendingOrbitalFromHud_ = false;
     helioPendingStartWave_ = false;
     helioPendingDelete_ = false;
     helioPendingQuickKey_ = -1;
-    orbiting_ = false;
-    rmbWasDown_ = false;
-    rmbStartedEmpty_ = false;
-    wantInhale_ = false;
-    wantExhale_ = false;
-    leftShiftWasDown_ = false;
     suppressMouseUntilRelease_ = false;
-    pendingScroll_ = 0.0;
     tacticalMapView_ = false;
     scoutPovActive_ = false;
     renderConfig_.scoutPovActive = false;
@@ -137,6 +164,8 @@ void App::ResetTransientSessionState() {
     renderConfig_.visorGlitch = 0.0f;
     renderConfig_.lightningFlash = 0.0f;
     lightningCooldown_ = 5.0f;
+    aegisVoiceCooldown_ = 0.0f;
+    aegisFirstStrikeVoiced_ = false;
     lastHoveredRadialWedge_ = -1;
     requestTsunamiKey_ = false;
     requestFloodKey_ = false;
@@ -152,7 +181,8 @@ void App::ResetTransientSessionState() {
     renderConfig_.rainRate = 0.0f;
     renderConfig_.eruptionRate = 0.0f;
     helioSim_.SetSelectedConstruct(-1);
-    helioHud_.ResetTransientState();
+    hud_.ResetTransientState(false);
+    helioHud_.ResetTransientState(false);
     helioLastCommWave_ = 0;
     helioBossCommSent_ = false;
     helioBossCinePlayedForWave_ = false;
@@ -163,16 +193,22 @@ void App::ResetTransientSessionState() {
 
 void App::FlushProfileStats(bool saveToDisk) {
     if (isHeadless_) return;
-    arcadeHub_.Profile().primordiaStars = std::max(arcadeHub_.Profile().primordiaStars, director_.TotalEarnedStars());
-    if (!helioSim_.IsSandbox()) {
-        arcadeHub_.Profile().helioBestWave = std::max(arcadeHub_.Profile().helioBestWave, helioSim_.BestWaveReached());
+    auto& prof = arcadeHub_.Profile();
+    prof.primordiaStars = std::max(prof.primordiaStars, director_.TotalEarnedStars());
+    if (helioSessionDirty_ && !helioSim_.IsSandbox() && !helioSim_.IsBossShowcase()) {
+        prof.helioBestWave = std::max(prof.helioBestWave, helioSim_.BestWaveReached());
         int deltaBosses = std::max(0, helioSim_.BossesDefeated() - helioRecordedBosses_);
         if (deltaBosses > 0) {
-            arcadeHub_.Profile().helioBossesDefeated += deltaBosses;
+            prof.helioBossesDefeated += deltaBosses;
             helioRecordedBosses_ = helioSim_.BossesDefeated();
         }
-        arcadeHub_.Profile().helioHighScore = std::max(arcadeHub_.Profile().helioHighScore, helioSim_.HighScore());
+        prof.helioHighScore = std::max(prof.helioHighScore, helioSim_.HighScore());
     }
+    prof.savedGraphicsQuality = static_cast<int>(renderConfig_.quality);
+    prof.hasSavedAudio = true;
+    prof.savedAudioMuted = renderConfig_.audioMuted;
+    prof.savedMasterVolume = renderConfig_.masterVolume;
+    prof.savedMusicVolume = renderConfig_.musicVolume;
     if (saveToDisk) {
         arcadeHub_.SaveProfile();
     }
@@ -292,8 +328,9 @@ void App::TriggerVisorAwakening(const char* theaterLabel, bool isHeadless) {
     renderConfig_.visorGlitch = 0.92f;
 }
 
-void App::StartPrimordiaIntroCinematic(bool isHeadless, bool forceDemo) {
+void App::StartPrimordiaIntroCinematic(bool isHeadless, bool forceDemo, bool briskPostPrologue) {
     if (isHeadless && !forceDemo) return;
+    ClearInteractiveDragState();
     scoutPovActive_ = false;
     renderConfig_.scoutPovActive = false;
     camera_.SetScoutMode(false);
@@ -317,54 +354,141 @@ void App::StartPrimordiaIntroCinematic(bool isHeadless, bool forceDemo) {
     inGameCine_.returnDist = 165.0f;
     inGameCine_.returnYaw = heroYaw;
     inGameCine_.returnPitch = 24.0f;
+    float ghHero = std::max(hf.SampleHeight(heroTarget.x, heroTarget.z), renderer_.Fluid().SeaLevel());
+    inGameCine_.kaiHeroPos = glm::vec3(heroTarget.x, ghHero + 24.0f, heroTarget.z);
 
-    if (lvl.id == "L01") {
-        // 3-beat voiced dramatic character-driven opening exchange: Raya -> A.E.G.I.S. -> KAI-0
+    struct SectorBriefingEntry {
+        const char* id;
+        const char* rayaSub;
+        const char* rayaWav;
+        const char* kaiSub;
+        const char* kaiWav;
+    };
+    static constexpr SectorBriefingEntry kSectorBriefings[] = {
+        {"L02",
+         "\"Sector Two, Obsidian Dam! A.E.G.I.S. cracked the central vent above our valley floor... if that lava reaches the coast, we lose the ridge!\"",
+         "cine_prim_l02_raya.wav",
+         "\"On approach, Commander. I will pour seawater straight across the magma flow to forge a permanent obsidian dam.\"",
+         "cine_prim_l02_kai.wav"},
+        {"L03",
+         "\"Atoll Relay Grid is split across coral straits, KAI-0! Our pathfinders are marooned with tidal surges building offshore.\"",
+         "cine_prim_l03_raya.wav",
+         "\"Scanners locked on the shallow sandbars. I will build land causeways across the straits and shield the outer relays.\"",
+         "cine_prim_l03_kai.wav"},
+        {"L04",
+         "\"Twin Calderas! Directorate seismic charges just woke both peaks at once... two coastal outposts are caught in the crossfire!\"",
+         "cine_prim_l04_raya.wav",
+         "\"Tracking dual magma plumes. Stay clear of the lava channels while I split my containment lines between both settlements.\"",
+         "cine_prim_l04_kai.wav"},
+        {"L05",
+         "\"Canyon Hydro-Plant is redlining! The upper reservoir wall fractured, and flash floods are racing toward the valley hubs!\"",
+         "cine_prim_l05_raya.wav",
+         "\"Act One relay link is almost complete. I will divert the waterfall runoff and extinguish any ember fires along the canyon rim.\"",
+         "cine_prim_l05_kai.wav"},
+        {"L06",
+         "\"Night of Twin Fires... A.E.G.I.S. is firing the orbital solar lance straight into the crust under storm cover! Visibility is near zero!\"",
+         "cine_prim_l06_raya.wav",
+         "\"Thermal optics calibrated for nightfall. Hold the perimeter while LUX-7 fights in orbit... I will lock down both lava fronts.\"",
+         "cine_prim_l06_kai.wav"},
+        {"L07",
+         "\"Shattered Straits has four sea-stack outposts exposed on every channel! Directorate surges are converging from opposite horizons!\"",
+         "cine_prim_l07_raya.wav",
+         "\"Plotting sand bridges between all four sea-stacks. Keep your pathfinders moving toward each Terra-Relay once the crossings solidify.\"",
+         "cine_prim_l07_kai.wav"},
+        {"L08",
+         "\"Crater Citadel! Three colony outposts are clinging to a flooded caldera rim while A.E.G.I.S. overloads the core right beneath us!\"",
+         "cine_prim_l08_raya.wav",
+         "\"High-pressure vents detected across the ring. I will reinforce the rim barriers and clear any basalt blockages along the ridge.\"",
+         "cine_prim_l08_kai.wav"},
+        {"L09",
+         "\"Tidal Atoll alert! Three directional mega-tsunamis are stacking up from the North, South, and West... the coral ring is bare!\"",
+         "cine_prim_l09_raya.wav",
+         "\"Charging Cryo-Lock and Tectonic Uplift. I will raise outer basalt reefs to break the swells and freeze the crest before impact.\"",
+         "cine_prim_l09_kai.wav"},
+        {"L10",
+         "\"Moonlit Canyon! Orbital cinder flares are igniting the terraced mesas while storm waterfalls swell the lower basin!\"",
+         "cine_prim_l10_raya.wav",
+         "\"Switching to atmospheric rain suppression. I will douse the mesa brushfires and channel the floodwaters safely to sea.\"",
+         "cine_prim_l10_kai.wav"},
+        {"L11",
+         "\"Shattered Tempest! A.E.G.I.S. is throwing everything at once... wildfires, twin eruptions, and dual tidal walls across all four islands!\"",
+         "cine_prim_l11_raya.wav",
+         "\"Geo-Core running at full output, Commander. We are one sector from planetary lock... I will not let a single outpost fall.\"",
+         "cine_prim_l11_kai.wav"},
+        {"L12",
+         "\"This is it... Veridia Cataclysm! A.E.G.I.S.'s final Purge Protocol is tearing the Citadel apart from land and sea!\"",
+         "cine_prim_l12_raya.wav",
+         "\"All reserve power routed to the surface relays. Quench the magma, freeze the mega-tsunamis, and end Directive Nine forever!\"",
+         "cine_prim_l12_kai.wav"}
+    };
+
+    if (lvl.id == "L01" && briskPostPrologue) {
+        // Coming straight out of Prologue Cutscene 0: brisk, non-repetitive KAI-0 touchdown beat!
         inGameCine_.beats.push_back(CineBeat{
-            7.9f, villageTarget, villageTarget + glm::vec3(0.0f, 3.0f, 0.0f),
-            64.0f, 80.0f, heroYaw - 58.0f, heroYaw - 30.0f, 11.0f, 14.5f,
-            story::Speaker::Pathfinder,
-            "COMMANDER RAYA  //  VERIDIA OUTPOST ONE",
-            "\"Mayday, any orbital relay... Veridia Outpost One is taking lava runup. The Directorate just pulled our evac!\"",
-            "cine_prim_l01_b0.wav",
+            9.2f, glm::mix(villageTarget, heroTarget, 0.45f), heroTarget,
+            110.0f, 165.0f, heroYaw - 28.0f, heroYaw, 17.0f, 24.0f,
+            story::Speaker::KAI0,
+            "UNIT KAI-0  //  OUTPOST ONE TOUCHDOWN",
+            "\"Touchdown over Outpost One, Commander. I will scoop earth and water to quench the magma ridge... guide your pathfinders to the Terra-Relay.\"",
+            "cine_prim_l01_deploy.wav",
             false
         });
+    } else if (lvl.id == "L01") {
+        // Direct L01 launch (skipped Prologue): full 3-beat voiced opening exchange
         inGameCine_.beats.push_back(CineBeat{
             7.8f, glm::mix(villageTarget, calderaTarget, 0.45f), calderaTarget,
             118.0f, 134.0f, heroYaw + 26.0f, heroYaw + 8.0f, 16.0f, 22.0f,
             story::Speaker::AEGIS,
             "A.E.G.I.S.  //  DIRECTORATE OVERSEER",
-            "\"Unit KAI-0. Colony Veridia is flagged for Purge Protocol. Stand down and let the coast clear.\"",
-            "cine_prim_l01_b1.wav",
+            "\"Purge Protocol active at Outpost One. Fault vents open... let the magma clear the valley.\"",
+            "cine_prim_l01_b0.wav",
             true
         });
         inGameCine_.beats.push_back(CineBeat{
-            6.8f, glm::mix(villageTarget, heroTarget, 0.5f), heroTarget,
-            122.0f, 165.0f, heroYaw - 18.0f, heroYaw, 18.0f, 24.0f,
+            8.0f, glm::mix(villageTarget, heroTarget, 0.5f), heroTarget,
+            115.0f, 148.0f, heroYaw - 26.0f, heroYaw - 8.0f, 16.0f, 21.0f,
             story::Speaker::KAI0,
             "UNIT KAI-0  //  DEFECTOR GEO-CORE",
-            "\"Negative, Aegis. Command tether severed. Stay behind the ridge, Raya... I am raising you a wall.\"",
+            "\"Tether severed, A.E.G.I.S. Commander Raya, stay behind the ridge... I am dropping to the coast.\"",
+            "cine_prim_l01_b1.wav",
+            false
+        });
+        inGameCine_.beats.push_back(CineBeat{
+            9.0f, villageTarget, heroTarget,
+            82.0f, 165.0f, heroYaw - 18.0f, heroYaw, 14.0f, 24.0f,
+            story::Speaker::Pathfinder,
+            "COMMANDER RAYA  //  VERIDIA OUTPOST ONE",
+            "\"Copy that, KAI-0! Quench the lava into obsidian walls, and clear a safe route to our Terra-Relay!\"",
             "cine_prim_l01_b2.wav",
             false
         });
     } else {
-        // Tailored crisp 2-beat sector briefing exchange between Raya and KAI-0
+        const SectorBriefingEntry* found = nullptr;
+        for (const auto& entry : kSectorBriefings) {
+            if (lvl.id == entry.id) { found = &entry; break; }
+        }
+        std::string rayaSub = found ? std::string(found->rayaSub) : ("\"" + lvl.name + " - " + lvl.subtitle + "\"");
+        std::string rayaWav = found ? std::string(found->rayaWav) : "";
+        std::string kaiSub  = found ? std::string(found->kaiSub)
+                                    : "\"Geo-Core online over the sector. I will hold the coastline and secure the path to every Terra-Relay.\"";
+        std::string kaiWav  = found ? std::string(found->kaiWav) : "cine_prim_generic_kai.wav";
+
         inGameCine_.beats.push_back(CineBeat{
-            3.2f, villageTarget, glm::mix(villageTarget, calderaTarget, 0.42f),
-            76.0f, 118.0f, heroYaw - 48.0f, heroYaw - 16.0f, 12.0f, 18.0f,
+            9.8f, villageTarget, glm::mix(villageTarget, calderaTarget, 0.45f),
+            84.0f, 128.0f, heroYaw - 48.0f, heroYaw - 14.0f, 13.0f, 19.0f,
             story::Speaker::Pathfinder,
-            "COMMANDER RAYA  //  SECTOR " + lvl.id + " BRIEFING",
-            "\"" + lvl.name + " - " + lvl.subtitle + "\"",
-            "",
+            "COMMANDER RAYA  //  SECTOR " + lvl.id + " - " + lvl.name,
+            rayaSub,
+            rayaWav,
             false
         });
         inGameCine_.beats.push_back(CineBeat{
-            6.8f, glm::mix(villageTarget, heroTarget, 0.65f), heroTarget,
-            130.0f, 165.0f, heroYaw - 14.0f, heroYaw, 19.0f, 24.0f,
+            8.6f, glm::mix(villageTarget, heroTarget, 0.65f), heroTarget,
+            126.0f, 165.0f, heroYaw - 14.0f, heroYaw, 18.0f, 24.0f,
             story::Speaker::KAI0,
             "UNIT KAI-0  //  GEO-CORE ONLINE",
-            "\"Copy that, Commander. Sculpting defenses and stabilizing the relay pylon - hold your ground.\"",
-            "cine_prim_generic_kai.wav",
+            kaiSub,
+            kaiWav,
             false
         });
     }
@@ -375,15 +499,26 @@ void App::StartPrimordiaIntroCinematic(bool isHeadless, bool forceDemo) {
     inGameCine_.activeBeat = 0;
     inGameCine_.beatElapsed = 0.0f;
     inGameCine_.startedPlayback = false;
+    inGameCine_.beatLeadFxFired = false;
+    inGameCine_.beatVoiceStarted = false;
+    inGameCine_.beatVoiceSawActive = false;
+    inGameCine_.beatPostVoiceHold = 0.0f;
     inGameCine_.speaker = b0.speaker;
     inGameCine_.speakerTag = b0.speakerTag;
     inGameCine_.subtitle = b0.subtitle;
     inGameCine_.isHostile = b0.isHostile;
-    camera_.SetLookTarget(b0.startTarget, b0.startDist, b0.startYaw, b0.startPitch);
+    camera_.SetCinematicLook(b0.startTarget, b0.startDist, b0.startYaw, b0.startPitch, 0.0f);
 }
 
 void App::StartHelioBossCinematic(const glm::vec2& bossPosXZ, bool isHeadless, bool forceDemo) {
     if (isHeadless && !forceDemo) return;
+    ClearInteractiveDragState();
+    if (scoutPovActive_) {
+        scoutPovActive_ = false;
+        renderConfig_.scoutPovActive = false;
+        helioCamera_.SetScoutMode(false);
+    }
+
     inGameCine_ = InGameCinematic{};
     inGameCine_.active = true;
     inGameCine_.kind = 2;
@@ -395,23 +530,21 @@ void App::StartHelioBossCinematic(const glm::vec2& bossPosXZ, bool isHeadless, b
     glm::vec3 bTgt(bossPosXZ.x, 5.2f, bossPosXZ.y);
     float baseYaw = glm::degrees(std::atan2(-bossPosXZ.x, -bossPosXZ.y));
 
-    // Beat 1: Menacing close-up dolly into the armored Eclipse Sovereign dreadnought as A.E.G.I.S. taunts
     inGameCine_.beats.push_back(CineBeat{
-        7.0f, glm::mix(glm::vec3(0.0f, 3.2f, 0.0f), bTgt, 0.72f), bTgt,
-        46.0f, 28.0f, baseYaw - 34.0f, baseYaw + 20.0f, 19.0f, 11.5f,
+        10.5f, glm::mix(glm::vec3(0.0f, 3.2f, 0.0f), bTgt, 0.72f), bTgt,
+        48.0f, 29.0f, baseYaw - 34.0f, baseYaw + 20.0f, 19.0f, 11.5f,
         story::Speaker::AEGIS,
         "A.E.G.I.S.  //  FLAGSHIP DIRECTIVE",
-        "\"Enough delay, Defectors. Deploying Eclipse Sovereign... adaptive chromatic armor online.\"",
+        "\"Eclipse Sovereign online. Adaptive chromatic shields engaged. Target their prisms... and extinguish the Solar Heart.\"",
         "cine_boss_b0.wav",
         true
     });
-    // Beat 2: Dramatic reverse sweep across the Prism Foundry laser deck as LUX-7 calls the counter
     inGameCine_.beats.push_back(CineBeat{
-        7.5f, bTgt, glm::mix(bTgt, glm::vec3(0.0f, 2.5f, 0.0f), 0.55f),
-        32.0f, 64.0f, baseYaw + 22.0f, baseYaw + 56.0f, 13.5f, 28.0f,
+        9.0f, bTgt, glm::mix(bTgt, glm::vec3(0.0f, 2.5f, 0.0f), 0.55f),
+        32.0f, 68.0f, baseYaw + 22.0f, baseYaw + 56.0f, 13.5f, 28.0f,
         story::Speaker::LUX7,
         "LUX-7  //  PRISM FOUNDRY",
-        "\"Its shield frequency is shifting! Split white light through your Prisms and hammer whatever color it exposes!\"",
+        "\"Watch its shield color, partner! Match your RGB lasers to its active weakness... and brace your mirrors for disruption waves!\"",
         "cine_boss_b1.wav",
         false
     });
@@ -422,11 +555,15 @@ void App::StartHelioBossCinematic(const glm::vec2& bossPosXZ, bool isHeadless, b
     inGameCine_.activeBeat = 0;
     inGameCine_.beatElapsed = 0.0f;
     inGameCine_.startedPlayback = false;
+    inGameCine_.beatLeadFxFired = false;
+    inGameCine_.beatVoiceStarted = false;
+    inGameCine_.beatVoiceSawActive = false;
+    inGameCine_.beatPostVoiceHold = 0.0f;
     inGameCine_.speaker = b0.speaker;
     inGameCine_.speakerTag = b0.speakerTag;
     inGameCine_.subtitle = b0.subtitle;
     inGameCine_.isHostile = b0.isHostile;
-    helioCamera_.SetLookTarget(b0.startTarget, b0.startDist, b0.startYaw, b0.startPitch);
+    helioCamera_.SetCinematicLook(b0.startTarget, b0.startDist, b0.startYaw, b0.startPitch, 0.0f);
 }
 
 void App::EndInGameCinematic(bool restoreCamera) {
@@ -434,7 +571,6 @@ void App::EndInGameCinematic(bool restoreCamera) {
     int k = inGameCine_.kind;
     inGameCine_.active = false;
     if (k == 1) {
-        // Restore caldera eruption rate to baseline after dramatic A.E.G.I.S. threat beat
         renderConfig_.eruptionRate = 0.0f;
     }
     if (!isHeadless_) audio_.StopVoice();
@@ -452,82 +588,584 @@ void App::StepInGameCinematic(float dt) {
         inGameCine_.active = false;
         return;
     }
-    // Wait cleanly until any illustrated cutscene modal or Visor boot-up animation clears so Beat 1 is NEVER occluded!
+    const float cdt = std::clamp(dt, 0.0f, 0.05f);
+
+    // Wait cleanly until any full-screen Story Cutscene or Visor Boot clears so Beat 0 is NEVER occluded!
     if (cutsceneUi_.IsCutsceneOpen() || (visorActive_ && renderConfig_.visorOpen < 0.90f)) {
         const auto& b0 = inGameCine_.beats.front();
-        if (inGameCine_.kind == 1) camera_.SetLookTarget(b0.startTarget, b0.startDist, b0.startYaw, b0.startPitch);
-        else if (inGameCine_.kind == 2) helioCamera_.SetLookTarget(b0.startTarget, b0.startDist, b0.startYaw, b0.startPitch);
+        if (inGameCine_.kind == 1) camera_.SetCinematicLook(b0.startTarget, b0.startDist, b0.startYaw, b0.startPitch, cdt);
+        else if (inGameCine_.kind == 2) helioCamera_.SetCinematicLook(b0.startTarget, b0.startDist, b0.startYaw, b0.startPitch, cdt);
         return;
     }
-    if (!inGameCine_.startedPlayback) {
+
+    const int beatCount = static_cast<int>(inGameCine_.beats.size());
+    inGameCine_.activeBeat = std::clamp(inGameCine_.activeBeat, 0, beatCount - 1);
+    const auto& b = inGameCine_.beats[static_cast<size_t>(inGameCine_.activeBeat)];
+
+    // 1. Trigger entrance sound/shake on beat entry (0.38s BEFORE voice so booms never clip first syllable!)
+    if (!inGameCine_.beatLeadFxFired) {
+        inGameCine_.beatLeadFxFired = true;
         inGameCine_.startedPlayback = true;
-        const auto& b0 = inGameCine_.beats.front();
         if (!isHeadless_) {
-            if (inGameCine_.kind == 2) audio_.TriggerImpactBoom();
-            else audio_.TriggerCommBeep(b0.isHostile);
-            if (!b0.voiceWav.empty()) audio_.PlayVoiceWav(b0.voiceWav);
-        }
-    }
-    inGameCine_.elapsed += std::clamp(dt, 0.0f, 0.05f);
-
-    float acc = 0.0f;
-    int newBeat = static_cast<int>(inGameCine_.beats.size()) - 1;
-    float localElapsed = 0.0f;
-    for (int i = 0; i < static_cast<int>(inGameCine_.beats.size()); ++i) {
-        float bd = std::max(inGameCine_.beats[static_cast<size_t>(i)].duration, 0.1f);
-        if (inGameCine_.elapsed < acc + bd) {
-            newBeat = i;
-            localElapsed = inGameCine_.elapsed - acc;
-            break;
-        }
-        acc += bd;
-        localElapsed = bd;
-    }
-
-    if (newBeat != inGameCine_.activeBeat) {
-        inGameCine_.activeBeat = newBeat;
-        const auto& nb = inGameCine_.beats[static_cast<size_t>(newBeat)];
-        inGameCine_.speaker = nb.speaker;
-        inGameCine_.speakerTag = nb.speakerTag;
-        inGameCine_.subtitle = nb.subtitle;
-        inGameCine_.isHostile = nb.isHostile;
-        if (!isHeadless_) {
-            if (nb.isHostile) {
+            if (b.isHostile || (inGameCine_.kind == 2 && inGameCine_.activeBeat == 0)) {
                 audio_.TriggerImpactBoom();
                 if (inGameCine_.kind == 1) camera_.AddTrauma(0.32f);
-                else if (inGameCine_.kind == 2) helioCamera_.AddTrauma(0.32f);
+                else if (inGameCine_.kind == 2) helioCamera_.AddTrauma(0.34f);
             } else {
                 audio_.TriggerCommBeep(false);
             }
-            if (!nb.voiceWav.empty()) audio_.PlayVoiceWav(nb.voiceWav);
-            else audio_.StopVoice();
         }
     }
-    inGameCine_.beatElapsed = localElapsed;
+
+    inGameCine_.beatElapsed += cdt;
+    inGameCine_.elapsed += cdt;
+
+    // 2. Start voiceover after clean 0.38s dramatic lead-in
+    constexpr float kLeadInSec = 0.38f;
+    if (!inGameCine_.beatVoiceStarted && inGameCine_.beatElapsed >= kLeadInSec) {
+        inGameCine_.beatVoiceStarted = true;
+        if (!isHeadless_ && audio_.IsRunning()) {
+            if (!b.voiceWav.empty()) {
+                audio_.PlayVoiceWav(b.voiceWav);
+            } else {
+                audio_.StopVoice();
+            }
+        }
+    }
 
     // Keep destructive lava eruption OFF during intro cutscene so no fire/magma ambushes the village before player control!
     if (inGameCine_.kind == 1) {
         renderConfig_.eruptionRate = 0.0f;
     }
 
-    const auto& b = inGameCine_.beats[static_cast<size_t>(inGameCine_.activeBeat)];
-    float bt = std::clamp(localElapsed / std::max(b.duration, 0.1f), 0.0f, 1.0f);
+    // 3. Determine camera progress & strict audio-driven beat completion
+    float expectedBeatDur = std::max(b.duration, 2.5f);
+    if (!isHeadless_ && audio_.IsRunning() && inGameCine_.beatVoiceStarted && audio_.VoiceDurationSec() > 0.5f) {
+        expectedBeatDur = std::max(expectedBeatDur, kLeadInSec + audio_.VoiceDurationSec() + 0.85f);
+    }
+    float bt = std::clamp(inGameCine_.beatElapsed / expectedBeatDur, 0.0f, 1.0f);
     float s = bt * bt * (3.0f - 2.0f * bt);
     glm::vec3 tgt = glm::mix(b.startTarget, b.endTarget, s);
     float dist = b.startDist + (b.endDist - b.startDist) * s;
-    float dyaw = b.endYaw - b.startYaw;
-    while (dyaw > 180.0f) dyaw -= 360.0f;
-    while (dyaw < -180.0f) dyaw += 360.0f;
+    float dyaw = std::remainder(b.endYaw - b.startYaw, 360.0f);
     float yaw = b.startYaw + dyaw * s;
     float pitch = b.startPitch + (b.endPitch - b.startPitch) * s;
     if (inGameCine_.kind == 1) {
-        camera_.SetLookTarget(tgt, dist, yaw, pitch);
+        camera_.SetCinematicLook(tgt, dist, yaw, pitch, cdt);
     } else if (inGameCine_.kind == 2) {
-        helioCamera_.SetLookTarget(tgt, dist, yaw, pitch);
+        helioCamera_.SetCinematicLook(tgt, dist, yaw, pitch, cdt);
     }
-    if (inGameCine_.elapsed >= inGameCine_.duration) {
-        EndInGameCinematic(true);
+
+    bool beatDone = false;
+    if (!isHeadless_ && audio_.IsRunning() && !b.voiceWav.empty()) {
+        if (audio_.IsVoicePlaying()) {
+            inGameCine_.beatVoiceSawActive = true;
+            inGameCine_.beatPostVoiceHold = 0.0f;
+        } else if (inGameCine_.beatVoiceStarted && (inGameCine_.beatVoiceSawActive || inGameCine_.beatElapsed > 1.8f)) {
+            inGameCine_.beatPostVoiceHold += cdt;
+            // Hold 0.85s breathing room after the last word before smoothly switching speaker
+            if (inGameCine_.beatPostVoiceHold >= 0.85f) {
+                beatDone = true;
+            }
+        }
+        // Hard safety cap so a broken file can never stall the cutscene forever
+        if (inGameCine_.beatElapsed >= 16.5f) beatDone = true;
+    } else {
+        if (inGameCine_.beatElapsed >= b.duration) beatDone = true;
     }
+
+    if (beatDone) {
+        if (inGameCine_.activeBeat + 1 < beatCount) {
+            ++inGameCine_.activeBeat;
+            inGameCine_.beatElapsed = 0.0f;
+            inGameCine_.beatLeadFxFired = false;
+            inGameCine_.beatVoiceStarted = false;
+            inGameCine_.beatVoiceSawActive = false;
+            inGameCine_.beatPostVoiceHold = 0.0f;
+            const auto& nb = inGameCine_.beats[static_cast<size_t>(inGameCine_.activeBeat)];
+            inGameCine_.speaker = nb.speaker;
+            inGameCine_.speakerTag = nb.speakerTag;
+            inGameCine_.subtitle = nb.subtitle;
+            inGameCine_.isHostile = nb.isHostile;
+        } else {
+            EndInGameCinematic(true);
+        }
+    }
+}
+
+void App::BeginStoryCutscene(int cutsceneId, int postAction, bool isArchiveReplay) {
+    ClearInteractiveDragState();
+    audio_.StopVoice();
+    lastVoicedCutsceneId_ = -1;
+    lastVoicedSlideIdx_ = -1;
+    cutscenePreparedShotId_ = -1;
+    pendingPostCutsceneAction_ = postAction;
+    if (!cutsceneSavedCfgValid_) {
+        cutsceneSavedCfg_ = renderConfig_;
+        cutsceneSavedCfgValid_ = true;
+    }
+    // Keep cutscene view crisp (clean visor, final-lit mode, no leftover glitch)
+    renderConfig_.visorOpen = 1.0f;
+    renderConfig_.visorGlitch = 0.0f;
+    renderConfig_.debugView = DebugViewMode::FinalLit;
+    renderConfig_.wireframe = false;
+    cutsceneUi_.StartCutscene(cutsceneId, isArchiveReplay);
+}
+
+void App::PrepareLiveCutsceneShot(int shotId, story::CutsceneStage stage) {
+    if (cutscenePreparedShotId_ == shotId) return;
+    cutscenePreparedShotId_ = shotId;
+    helioRenderer_.ClearParticles();
+
+    if (stage == story::CutsceneStage::OrbitalFoundry) {
+        cutsceneCamera_.SetPanBounds(180.0f);
+        cutsceneCamera_.SetScoutMode(false);
+        if (shotId == 0) {
+            // Prologue Beat 0 (Raya): Peaceful sunlit Foundry ring suspended above Planet Veridia
+            cutsceneHelioSim_.Initialize(0, true);
+            cutsceneHelioSim_.SetSunAngleDeg(32.0f);
+            cutsceneHelioSim_.StepTick(0.016f);
+        } else if (shotId == 3) {
+            // Act II Twist Beat 0 (A.E.G.I.S.): Solar Lance superheated over Foundry aimed downward at Veridia!
+            cutsceneHelioSim_.Initialize(1, true);
+            cutsceneHelioSim_.SetSunAngleDeg(-28.0f);
+            cutsceneHelioSim_.TriggerSolarFlare();
+            cutsceneHelioSim_.TriggerOrbitalStrike(glm::vec2(0.0f, -6.0f));
+            cutsceneHelioSim_.StepTick(0.016f);
+            SpawnHelioAbilityBurst(helioRenderer_, glm::vec2(0.0f, -6.0f), glm::vec3(1.0f, 0.36f, 0.14f), 16.0f);
+        } else if (shotId == 5) {
+            // Orbital Front Beat 0 (LUX-7): Sunlit Foundry ring & Solar Heart with starter optical array
+            cutsceneHelioSim_.Initialize(0, true);
+            cutsceneHelioSim_.SetSunAngleDeg(18.0f);
+            cutsceneHelioSim_.StartNextWave();
+            for (int k = 0; k < 24; ++k) cutsceneHelioSim_.StepTick(0.016f);
+        } else if (shotId == 6) {
+            // Orbital Front Beat 1 (LUX-7): Live RGB Dispersion Prisms & Alchemy beams blazing!
+            cutsceneHelioSim_.SpawnShowcaseBossRig();
+            cutsceneHelioSim_.TriggerSolarFlare();
+            for (int k = 0; k < 20; ++k) {
+                auto o = cutsceneHelioSim_.StepTick(0.016f);
+                helioRenderer_.SpawnParticles(o.particles);
+                helioRenderer_.StepParticles(0.016f);
+            }
+        } else if (shotId == 7 || shotId == 8) {
+            // Climax Beats 0 & 1: Eclipse Sovereign dreadnought + Pentaprism RGB crossfire!
+            cutsceneHelioSim_.SpawnShowcaseBossRig();
+            cutsceneHelioSim_.TriggerSolarFlare();
+            for (int k = 0; k < 18; ++k) {
+                auto o = cutsceneHelioSim_.StepTick(0.016f);
+                helioRenderer_.SpawnParticles(o.particles);
+                helioRenderer_.StepParticles(0.016f);
+            }
+        } else {
+            // Epilogue Beat 1 (LUX-7): Serene golden high-orbit Prism Foundry warming Veridia peacefully
+            cutsceneHelioSim_.Initialize(0, true);
+            cutsceneHelioSim_.SetSunAngleDeg(48.0f);
+            cutsceneHelioSim_.StepTick(0.016f);
+        }
+    } else {
+        // SurfaceVeridia shots use live SceneRenderer with choreographed lighting & atmospheric mood!
+        cutsceneCamera_.SetScoutMode(false);
+        renderConfig_.stillWaterTimer = 0.0f;
+        renderConfig_.eruptionRate = 0.0f;
+        renderConfig_.rainRate = 0.0f;
+        renderConfig_.lightningFlash = 0.0f;
+        if (shotId == 1) {
+            // Prologue Beat 1 (A.E.G.I.S.): Ominous crimson dusk over Veridia's volcanic peak
+            renderConfig_.sunAzimuthDeg = 64.0f;
+            renderConfig_.sunElevationDeg = 7.5f;
+        } else if (shotId == 2) {
+            // Prologue Beat 2 (KAI-0): Golden-emerald hero reveal of player's customized 3D KAI-0 Geo-Core
+            renderConfig_.sunAzimuthDeg = 42.0f;
+            renderConfig_.sunElevationDeg = 22.0f;
+        } else if (shotId == 4) {
+            // Act II Twist Beat 1 (Raya): Storm-lit night over twin calderas with rain & lightning!
+            renderConfig_.sunAzimuthDeg = 52.0f;
+            renderConfig_.sunElevationDeg = -8.5f;
+            renderConfig_.rainRate = 0.28f;
+            renderConfig_.lightningFlash = 0.65f;
+        } else {
+            // Epilogue Beat 0 (KAI-0): Warm golden sunrise over tranquil Veridia valleys & lagoon
+            renderConfig_.sunAzimuthDeg = 38.0f;
+            renderConfig_.sunElevationDeg = 18.0f;
+        }
+    }
+}
+
+void App::RenderLiveStoryCutscene(float cdt, int fbW, int fbH, bool isHeadless, story::CutsceneActions& outAct) {
+    const auto& spec = story::StoryManager::GetCutscene(cutsceneUi_.CurrentCutsceneId());
+    if (spec.slides.empty()) {
+        cutsceneUi_.CloseCutscene(false);
+        outAct.finished = true;
+        return;
+    }
+    const int safeIdx = std::clamp(cutsceneUi_.CurrentSlideIdx(), 0, static_cast<int>(spec.slides.size()) - 1);
+    const auto& slide = spec.slides[static_cast<size_t>(safeIdx)];
+
+    PrepareLiveCutsceneShot(slide.shotId, slide.stage);
+
+    // Synchronize real spoken voiceover WAVs after clean 0.36s visual cross-dissolve lead-in!
+    if (!isHeadless && !cutsceneUi_.IsShowingDecision()) {
+        const int cid = cutsceneUi_.CurrentCutsceneId();
+        const int sid = safeIdx;
+        if (!cutsceneUi_.VoiceTriggeredForSlide() && cutsceneUi_.SlideElapsed() >= 0.36f) {
+            cutsceneUi_.MarkSlideVoiceStarted();
+            lastVoicedCutsceneId_ = cid;
+            lastVoicedSlideIdx_ = sid;
+            std::string wav = "cut_" + std::to_string(cid) + "_s" + std::to_string(sid) + ".wav";
+            if (slide.speaker == story::Speaker::AEGIS) {
+                audio_.TriggerCommBeep(true);
+            }
+            audio_.PlayVoiceWav(wav);
+        }
+    } else if (cutsceneUi_.IsShowingDecision() && lastVoicedCutsceneId_ != -1) {
+        lastVoicedCutsceneId_ = -1;
+        lastVoicedSlideIdx_ = -1;
+        audio_.StopVoice();
+    }
+
+    const float t = cutsceneUi_.SlideElapsed();
+    const float u = std::clamp(t / 13.5f, 0.0f, 1.0f);
+    const float ease = u * u * (3.0f - 2.0f * u);
+    const float rScale = std::clamp(renderConfig_.renderScale, 0.50f, 1.0f);
+    const int rw = std::max(64, static_cast<int>(std::lround(static_cast<float>(fbW) * rScale)));
+    const int rh = std::max(64, static_cast<int>(std::lround(static_cast<float>(fbH) * rScale)));
+
+    if (slide.stage == story::CutsceneStage::OrbitalFoundry) {
+        // Gentle slow-motion 3D orbital animation so beams, planet, particles, and ships glide smoothly!
+        auto cOut = cutsceneHelioSim_.StepTick(cdt * ((slide.shotId >= 6 && slide.shotId <= 8) ? 0.32f : 0.22f), -1, true);
+        helioRenderer_.SpawnParticles(cOut.particles);
+        helioRenderer_.StepParticles(cdt * 0.75f);
+
+        glm::vec3 camTgt(0.0f, 2.5f, 0.0f);
+        float dist = 112.0f, yaw = 24.0f, pitch = 30.0f;
+        if (slide.shotId == 0) {
+            // Sweeping orbital establish over Planet Veridia & Prism Foundry
+            camTgt = glm::mix(glm::vec3(-6.0f, 3.0f, -8.0f), glm::vec3(4.0f, 2.0f, 4.0f), ease);
+            dist  = glm::mix(124.0f, 94.0f, ease);
+            yaw   = glm::mix(16.0f, 54.0f, ease);
+            pitch = glm::mix(30.0f, 20.0f, ease);
+        } else if (slide.shotId == 3) {
+            // A.E.G.I.S. Solar Lance firing into Veridia's crust
+            camTgt = glm::vec3(0.0f, 4.0f, -4.0f);
+            dist  = glm::mix(92.0f, 132.0f, ease);
+            yaw   = glm::mix(38.0f, 84.0f, ease);
+            pitch = glm::mix(46.0f, 30.0f, ease);
+        } else if (slide.shotId == 5) {
+            // LUX-7 hijacking Foundry emitter ring
+            camTgt = glm::mix(glm::vec3(0.0f, 2.0f, 0.0f), glm::vec3(4.0f, 3.0f, -4.0f), ease);
+            dist  = glm::mix(118.0f, 82.0f, ease);
+            yaw   = glm::mix(-22.0f, 38.0f, ease);
+            pitch = glm::mix(34.0f, 22.0f, ease);
+        } else if (slide.shotId == 6) {
+            // Live RGB Dispersion Prism & cross-beam Alchemy sweep
+            camTgt = glm::vec3(0.0f, 2.5f, 0.0f);
+            dist  = glm::mix(76.0f, 98.0f, ease);
+            yaw   = glm::mix(54.0f, 122.0f, ease);
+            pitch = glm::mix(26.0f, 40.0f, ease);
+        } else if (slide.shotId == 7) {
+            // Menacing close dolly around the Eclipse Sovereign dreadnought!
+            glm::vec3 bPos(0.0f, 5.2f, -34.0f);
+            if (const auto* boss = cutsceneHelioSim_.ActiveBoss()) {
+                bPos = glm::vec3(boss->posXZ.x, 5.4f, boss->posXZ.y);
+            }
+            float bYaw = glm::degrees(std::atan2(-bPos.x, -bPos.z));
+            camTgt = glm::mix(bPos * 0.65f, bPos, ease);
+            dist  = glm::mix(74.0f, 42.0f, ease);
+            yaw   = glm::mix(bYaw - 32.0f, bYaw + 22.0f, ease);
+            pitch = glm::mix(22.0f, 12.0f, ease);
+        } else if (slide.shotId == 8) {
+            // Wide tactical pullback showing RGB lasers converging on Sovereign
+            glm::vec3 bPos(0.0f, 4.2f, -30.0f);
+            if (const auto* boss = cutsceneHelioSim_.ActiveBoss()) {
+                bPos = glm::vec3(boss->posXZ.x, 4.5f, boss->posXZ.y);
+            }
+            float bYaw = glm::degrees(std::atan2(-bPos.x, -bPos.z));
+            camTgt = glm::mix(bPos, glm::vec3(0.0f, 2.5f, 0.0f), ease);
+            dist  = glm::mix(54.0f, 122.0f, ease);
+            yaw   = glm::mix(bYaw + 22.0f, bYaw + 74.0f, ease);
+            pitch = glm::mix(16.0f, 36.0f, ease);
+        } else {
+            // Epilogue Beat 1 (shotId 10): Peaceful high-orbit Prism Foundry warming Veridia
+            camTgt = glm::vec3(0.0f, 3.0f, 0.0f);
+            dist  = glm::mix(104.0f, 148.0f, ease);
+            yaw   = glm::mix(138.0f, 198.0f, ease);
+            pitch = glm::mix(26.0f, 16.0f, ease);
+        }
+
+        helioRenderer_.Resize(rw, rh);
+        renderer_.PostFx().Resize(rw, rh);
+        cutsceneCamera_.SetViewport(fbW, fbH);
+        cutsceneCamera_.SetCinematicLook(camTgt, dist, yaw, pitch, cdt);
+        helioRenderer_.RenderFrame(cutsceneHelioSim_, cutsceneCamera_, renderConfig_, timeStep_.SimTime(), shaders_, renderer_.PostFx(), nullptr);
+
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, fbW, fbH);
+        glDisable(GL_DEPTH_TEST);
+        glClearColor(0.02f, 0.03f, 0.05f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        helioRenderer_.BlitLdrToSwapchain(fbW, fbH);
+    } else {
+        // Live SurfaceVeridia 3D Cutscene Shot (SceneRenderer + atmospheric lightning + customized KAI-0 Geo-Core!)
+        const auto& hf = renderer_.Heightfield();
+        glm::vec3 vPos = hf.stats.villageSpot;
+        glm::vec3 cPos = hf.stats.calderaCenter;
+        glm::vec2 toCal(cPos.x - vPos.x, cPos.z - vPos.z);
+        float heroYaw = (glm::length(toCal) > 1.0f) ? glm::degrees(std::atan2(-toCal.x, -toCal.y)) : 22.0f;
+
+        glm::vec3 camTgt(0.0f, 14.0f, 0.0f);
+        float dist = 175.0f, yaw = heroYaw, pitch = 20.0f;
+        bool showKaiOrb = false;
+        glm::vec3 kaiPos(0.0f, 44.0f, 0.0f);
+        float kaiScale = 2.4f;
+
+        if (slide.shotId == 1) {
+            // A.E.G.I.S. Purge Protocol: ominous push-in toward Veridia's volcanic caldera at dusk
+            glm::vec3 calTgt(cPos.x, std::max(cPos.y, 24.0f) + 6.0f, cPos.z);
+            camTgt = glm::mix(glm::mix(vPos, calTgt, 0.35f), calTgt, ease);
+            dist  = glm::mix(225.0f, 138.0f, ease);
+            yaw   = glm::mix(heroYaw + 32.0f, heroYaw - 12.0f, ease);
+            pitch = glm::mix(14.0f, 22.0f, ease);
+        } else if (slide.shotId == 2) {
+            // KAI-0 Defection: dramatic close orbit around the player's customized 3D KAI-0 Geo-Core hovering above Veridia!
+            float gh = std::max(hf.SampleHeight(vPos.x, vPos.z), renderer_.Fluid().SeaLevel());
+            kaiPos = glm::vec3(vPos.x, gh + 32.0f + std::sin(t * 2.1f) * 0.9f, vPos.z);
+            showKaiOrb = true;
+            kaiScale = 2.55f;
+            camTgt = kaiPos;
+            dist  = glm::mix(28.0f, 15.0f, ease);
+            yaw   = glm::mix(heroYaw - 42.0f, heroYaw + 26.0f, ease);
+            pitch = glm::mix(7.0f, 14.0f, ease);
+        } else if (slide.shotId == 4) {
+            // Act II Twist Beat 1 (Raya): Storm-lit night over twin calderas with periodic lightning!
+            if (renderConfig_.lightningFlash > 0.0f) {
+                renderConfig_.lightningFlash = std::max(0.0f, renderConfig_.lightningFlash - cdt * 1.9f);
+            }
+            if (std::fmod(t, 4.2f) < cdt * 1.2f && t > 0.5f) {
+                renderConfig_.lightningFlash = 1.05f;
+                renderConfig_.lightningAzimuth = t * 1.7f;
+                if (!isHeadless) audio_.TriggerThunder();
+            }
+            glm::vec3 mid = glm::mix(vPos, cPos, 0.48f);
+            mid.y = std::max(mid.y, 16.0f);
+            camTgt = glm::mix(vPos + glm::vec3(0.0f, 10.0f, 0.0f), mid, ease);
+            dist  = glm::mix(190.0f, 128.0f, ease);
+            yaw   = glm::mix(heroYaw + 18.0f, heroYaw - 30.0f, ease);
+            pitch = glm::mix(22.0f, 14.0f, ease);
+        } else {
+            // Epilogue Beat 0 (shotId 9): Golden sunrise panoramic sweep over peaceful Veridia & KAI-0!
+            float gh = std::max(hf.SampleHeight(vPos.x, vPos.z), renderer_.Fluid().SeaLevel());
+            kaiPos = glm::vec3(vPos.x + 12.0f, gh + 22.0f + std::sin(t * 1.8f) * 0.7f, vPos.z - 8.0f);
+            showKaiOrb = true;
+            kaiScale = 2.0f;
+            camTgt = glm::mix(glm::vec3(vPos.x, gh + 10.0f, vPos.z), glm::vec3(0.0f, 16.0f, 0.0f), ease);
+            dist  = glm::mix(155.0f, 225.0f, ease);
+            yaw   = glm::mix(heroYaw - 24.0f, heroYaw + 38.0f, ease);
+            pitch = glm::mix(16.0f, 26.0f, ease);
+        }
+
+        renderer_.Resize(rw, rh);
+        cutsceneCamera_.SetViewport(fbW, fbH);
+        cutsceneCamera_.SetCinematicLook(camTgt, dist, yaw, pitch, cdt);
+
+        game::BreathState previewBs{};
+        previewBs.carried = game::BreathMaterial::None;
+        previewBs.fill = 0.0f;
+        previewBs.radius = 0.0f;
+        std::array<glm::vec3, 16> emptyRib{};
+        renderer_.SetBreathVisual(showKaiOrb, previewBs, kaiPos, kaiScale, emptyRib);
+
+        profiler_.BeginFrame();
+        renderer_.RenderFrame(cutsceneCamera_, renderConfig_, timeStep_.SimTime(), shaders_, profiler_);
+        profiler_.EndFrame();
+
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, fbW, fbH);
+        glDisable(GL_DEPTH_TEST);
+        glClearColor(0.03f, 0.04f, 0.06f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        renderer_.BlitLdrToSwapchain(fbW, fbH);
+    }
+
+    // Update music bed gently during cutscene (no loud ocean/combat SFX over dialogue!)
+    if (audio_.IsRunning()) {
+        audio::AudioTelemetry at;
+        at.musicMode = (slide.stage == story::CutsceneStage::OrbitalFoundry) ? 2 : 1;
+        at.surfIntensity = (slide.stage == story::CutsceneStage::SurfaceVeridia) ? 0.25f : 0.0f;
+        at.lavaIntensity = (slide.shotId == 1 || slide.shotId == 4) ? 0.30f : 0.0f;
+        at.rainIntensity = (slide.shotId == 4) ? 0.35f : 0.0f;
+        at.combatIntensity = (slide.speaker == story::Speaker::AEGIS || slide.shotId == 7 || slide.shotId == 8) ? 0.55f : 0.12f;
+        at.musicVolume = renderConfig_.musicVolume;
+        at.masterVolume = renderConfig_.audioMuted ? 0.0f : renderConfig_.masterVolume;
+        audio_.UpdateTelemetry(at);
+    }
+
+    // Draw sleek Live-3D Widescreen Cutscene Overlay (letterbox, minimal comms waveform, synced subtitles!)
+    inspector_.BeginFrame();
+    outAct = cutsceneUi_.DrawCutscene(cdt, inspector_.Fonts(), story_.State(), BuildCutsceneAudioState());
+    {
+        auto pend = cutsceneUi_.ConsumePendingActions();
+        outAct.finished |= pend.finished;
+        outAct.skipped  |= pend.skipped;
+    }
+    inspector_.EndFrame();
+}
+
+void App::FinishStoryCutscene(const story::CutsceneActions& cutAct, bool isHeadless) {
+    const int finishedId = cutsceneUi_.CurrentCutsceneId();
+    const bool wasArchive = cutsceneUi_.IsArchiveReplay();
+    const int postAction = pendingPostCutsceneAction_;
+    pendingPostCutsceneAction_ = 0;
+    lastVoicedCutsceneId_ = -1;
+    lastVoicedSlideIdx_ = -1;
+    cutscenePreparedShotId_ = -1;
+    audio_.StopVoice();
+
+    if (cutsceneSavedCfgValid_) {
+        renderConfig_.sunAzimuthDeg   = cutsceneSavedCfg_.sunAzimuthDeg;
+        renderConfig_.sunElevationDeg = cutsceneSavedCfg_.sunElevationDeg;
+        renderConfig_.eruptionRate    = cutsceneSavedCfg_.eruptionRate;
+        renderConfig_.rainRate        = cutsceneSavedCfg_.rainRate;
+        renderConfig_.lightningFlash  = 0.0f;
+        renderConfig_.visorOpen       = 1.0f;
+        renderConfig_.visorGlitch     = 0.0f;
+        renderConfig_.debugView       = cutsceneSavedCfg_.debugView;
+        renderConfig_.wireframe       = cutsceneSavedCfg_.wireframe;
+        cutsceneSavedCfgValid_ = false;
+    }
+
+    // Apply Command Decision ONCE (never double-stack if player kept the same directive!)
+    if (!wasArchive && cutAct.decisionAct == 1 && cutAct.decisionChoice > 0) {
+        const int prev = story_.State().act1Choice;
+        story_.State().act1Choice = cutAct.decisionChoice;
+        if (!isHeadless) story_.State().Save();
+        if (prev != cutAct.decisionChoice) {
+            if (activeExp_ == ActiveExperience::Primordia && cutAct.decisionChoice == 1 && postAction != 1 && postAction != 5) {
+                director_.GrantBonusPowerCharge(2, 1);
+                director_.GrantBonusPowerCharge(3, 1);
+            } else if (activeExp_ == ActiveExperience::Helioclast && cutAct.decisionChoice == 2 && postAction != 2 && postAction != 3) {
+                helioSim_.ApplyStoryLoadout(120, 0.0f, 1.0f, 1.15f, 1.0f);
+            }
+        }
+        audio_.TriggerChime(false);
+    } else if (!wasArchive && cutAct.decisionAct == 2 && cutAct.decisionChoice > 0) {
+        const int prev = story_.State().act2Choice;
+        story_.State().act2Choice = cutAct.decisionChoice;
+        if (!isHeadless) story_.State().Save();
+        if (prev != cutAct.decisionChoice) {
+            if (activeExp_ == ActiveExperience::Primordia && cutAct.decisionChoice == 1) {
+                director_.GrantBonusPowerCharge(0, 1);
+                director_.GrantBonusPowerCharge(1, 1);
+            } else if (activeExp_ == ActiveExperience::Helioclast && cutAct.decisionChoice == 2) {
+                helioSim_.ApplyStoryLoadout(0, 25.0f, 1.0f, 1.0f, 0.82f);
+            }
+        }
+        audio_.TriggerChime(false);
+    }
+
+    if (!wasArchive && finishedId == 0 && !story_.State().prologueSeen) {
+        story_.State().prologueSeen = true;
+        if (!isHeadless) story_.State().Save();
+    }
+
+    if (postAction == 1) {
+        // Prologue finished -> Launch Act I PRIMORDIA L01 with brisk touchdown (no repeated defection speech!)
+        LaunchPrimordiaSector("L01", isHeadless, true);
+    } else if (postAction == 2) {
+        // Act II Twist finished -> Chain into Orbital Front Cutscene 2 (if unseen), then deploy HELIOCLAST!
+        if (!isHeadless && !story_.State().orbitalIntroSeen) {
+            story_.State().orbitalIntroSeen = true;
+            story_.State().Save();
+            BeginStoryCutscene(2, 3, false);
+        } else {
+            LaunchHelioclastSession(0, false, false, false, isHeadless, false);
+        }
+    } else if (postAction == 3) {
+        // Orbital Front Cutscene 2 finished -> Deploy into HELIOCLAST Arena 0 with Visor Awakening!
+        LaunchHelioclastSession(0, false, false, false, isHeadless, false);
+    } else if (postAction == 4) {
+        // Climax Cutscene 3 (Eclipse Sovereign) finished -> Live 3D Boss Entrance flyover!
+        if (const auto* boss = helioSim_.ActiveBoss()) {
+            StartHelioBossCinematic(boss->posXZ, isHeadless, false);
+        }
+    } else if (postAction == 5) {
+        // Act II Twist finished upon jumping directly into L06 -> now run L06 Visor + 3D Sector Intro cleanly!
+        TriggerVisorAwakening(("SECTOR " + director_.ActiveLevel().id + " // " + director_.ActiveLevel().name).c_str(), isHeadless);
+        StartPrimordiaIntroCinematic(isHeadless, false, false);
+    }
+}
+
+void App::LaunchPrimordiaSector(const std::string& levelId, bool isHeadless, bool briskPostPrologue) {
+    ResetTransientSessionState();
+    hangPreviewWasPrim_ = false;
+    renderConfig_.inspectorOpen = false;
+    activeExp_ = ActiveExperience::Primordia;
+    LoadLevelAndRebuild(levelId, false, 0);
+    ApplyPrimordiaStoryPerks(isHeadless);
+    director_.Tutorial().guidedActive = (!isHeadless && levelId == "L01");
+    director_.Tutorial().guidedStep = 0;
+    FocusCameraOnLevelStart();
+    renderConfig_.sunAzimuthDeg = director_.ActiveLevel().sunAzimuthStart;
+    renderConfig_.sunElevationDeg = director_.ActiveLevel().sunElevationStart;
+
+    if (!isHeadless && levelId == "L06" && !story_.State().act2TwistSeen) {
+        // Play Act II Twist FIRST; defer L06 Visor + 3D Briefing until Cutscene 1 closes (zero overlay collision!)
+        story_.State().act2TwistSeen = true;
+        story_.State().Save();
+        BeginStoryCutscene(1, 5, false);
+    } else {
+        TriggerVisorAwakening(("SECTOR " + levelId + " // " + director_.ActiveLevel().name).c_str(), isHeadless);
+        StartPrimordiaIntroCinematic(isHeadless, false, briskPostPrologue);
+    }
+    audio_.TriggerChime(true);
+}
+
+void App::LaunchHelioclastSession(
+    int arena,
+    bool sandbox,
+    bool bossShowcase,
+    bool aiArena,
+    bool isHeadless,
+    bool playOrbitalIntroIfUnseen) {
+    FlushProfileStats(false);
+    ResetTransientSessionState();
+    hangPreviewWasPrim_ = false;
+    renderConfig_.inspectorOpen = false;
+    helioRecordedBosses_ = 0;
+    helioSessionDirty_ = !sandbox && !bossShowcase;
+    helioRenderer_.ClearParticles();
+    if (bossShowcase) {
+        helioSim_.SpawnShowcaseBossRig();
+        helioCamera_.SetLookTarget(glm::vec3(0.0f, 1.0f, 0.0f), 142.0f, 34.0f, 44.0f);
+    } else if (aiArena) {
+        helioSim_.GenerateAIArena(aiArenaCounter_++, sandbox);
+        helioCamera_.SetLookTarget(glm::vec3(0.0f, 1.0f, 0.0f), 124.0f, 28.0f, 44.0f);
+    } else {
+        helioSim_.Initialize(arena, sandbox);
+        helioCamera_.SetLookTarget(glm::vec3(0.0f, 1.0f, 0.0f), 124.0f, 28.0f, 44.0f);
+    }
+    ApplyHelioclastStoryPerks(isHeadless);
+    activeExp_ = ActiveExperience::Helioclast;
+
+    if (!isHeadless && playOrbitalIntroIfUnseen && !sandbox && !bossShowcase && !story_.State().orbitalIntroSeen) {
+        story_.State().orbitalIntroSeen = true;
+        story_.State().Save();
+        // Play Orbital Front Cutscene 2 FIRST; defer Visor + LUX-7 comm until Cutscene 2 finishes!
+        BeginStoryCutscene(2, 3, false);
+        return;
+    }
+
+    TriggerVisorAwakening("ORBITAL FRONT // PRISM FOUNDRY", isHeadless);
+    if (!isHeadless) {
+        if (bossShowcase) {
+            story_.PushComm(story::Speaker::AEGIS, "A.E.G.I.S. // ECLIPSE SOVEREIGN",
+                "Solar Heart shield failure imminent. Rogue unit LUX-7 will be dismantled.", 6.5f, true);
+        } else {
+            story_.PushComm(story::Speaker::LUX7, "LUX-7 // FOUNDRY LINK ONLINE",
+                "Solar emitter locked. Aim Mirrors and split beams with Prisms to hold the orbital lanes!", 6.0f, false);
+        }
+    }
+    audio_.TriggerChime(true);
 }
 
 void App::ApplyPrimordiaStoryPerks(bool isHeadless) {
@@ -603,8 +1241,12 @@ void App::ApplyHelioclastStoryPerks(bool isHeadless) {
 
 void App::StepCinematicAtmosphere(float dt, bool isHeadless) {
     dt = std::clamp(dt, 0.0f, 0.05f);
+    if (aegisVoiceCooldown_ > 0.0f) {
+        aegisVoiceCooldown_ = std::max(0.0f, aegisVoiceCooldown_ - dt);
+    }
 
-    if (visorActive_ && !cliVisorOverride_) {
+    // Freeze Visor Boot animation while a Story Cutscene is open so Visor NEVER ticks invisibly underneath!
+    if (visorActive_ && !cliVisorOverride_ && !cutsceneUi_.IsCutsceneOpen()) {
         visorTimer_ += dt;
         float t = std::clamp(visorTimer_ / 2.25f, 0.0f, 1.0f);
         renderConfig_.visorOpen = t * t * (3.0f - 2.0f * t);
@@ -721,8 +1363,9 @@ void App::StartAIIslandAndRebuild(sim::IslandAIStyle style) {
     director_.StartSandbox(lastIslandFitness_.winningArchetype, lastIslandFitness_.winningSeed, renderConfig_);
     currentSeed_ = lastIslandFitness_.winningSeed;
     breath_.Reset();
-    renderer_.RebuildIsland(currentSeed_, !renderConfig_.closedBasinMode, lastIslandFitness_.winningArchetype);
+    renderer_.LoadGeneratedIsland(std::move(hf), !renderConfig_.closedBasinMode);
     director_.OnIslandRebuilt(renderer_.Heightfield(), renderConfig_);
+    ApplyPrimordiaStoryPerks(isHeadless_);
     naturePodCooldowns_.assign(renderer_.Heightfield().stats.naturePods.size(), 0.0f);
     renderer_.UpdateAnimatedAgents(
         director_.Villagers().PackedGpuAgents(),
@@ -732,7 +1375,6 @@ void App::StartAIIslandAndRebuild(sim::IslandAIStyle style) {
     std::snprintf(buf, sizeof(buf), "AI evolved '%s' (Fitness %d/100)! Press [B] to inspect Utility-AI tribe!",
                   lastIslandFitness_.styleName.c_str(), lastIslandFitness_.overallScore);
     director_.SetKai(buf, 3);
-    (void)hf;
 }
 
 void App::ActivateDemoPreset(int presetNum) {
@@ -785,81 +1427,85 @@ void App::ActivateDemoPreset(int presetNum) {
     director_.Tutorial().guidedActive = false;
 }
 
+void App::ApplyOverrideKeyValue(const std::string& k, const std::string& v) {
+    try {
+        if (k == "quality") {
+            if (v == "low" || v == "0") ApplyGraphicsQualityPreset(renderConfig_, GraphicsQuality::Low);
+            else if (v == "medium" || v == "med" || v == "1") ApplyGraphicsQualityPreset(renderConfig_, GraphicsQuality::Medium);
+            else if (v == "high" || v == "2") ApplyGraphicsQualityPreset(renderConfig_, GraphicsQuality::High);
+            else if (v == "ultra" || v == "3") ApplyGraphicsQualityPreset(renderConfig_, GraphicsQuality::Ultra);
+        } else if (k == "render.scale") {
+            renderConfig_.renderScale = std::clamp(std::stof(v), 0.50f, 1.0f);
+        } else if (k == "sun.azimuth") renderConfig_.sunAzimuthDeg = std::stof(v);
+        else if (k == "sun.elevation") renderConfig_.sunElevationDeg = std::stof(v);
+        else if (k == "sun.intensity") renderConfig_.sunIntensity = std::stof(v);
+        else if (k == "exposure") renderConfig_.exposure = std::stof(v);
+        else if (k == "csm") renderConfig_.enableCSM = (v == "1" || v == "true" || v == "on");
+        else if (k == "ibl") renderConfig_.enableIBL = (v == "1" || v == "true" || v == "on");
+        else if (k == "gtao") renderConfig_.enableGTAO = (v == "1" || v == "true" || v == "on");
+        else if (k == "bloom") renderConfig_.enableBloom = (v == "1" || v == "true" || v == "on");
+        else if (k == "foliage") renderConfig_.enableFoliage = (v == "1" || v == "true" || v == "on");
+        else if (k == "water") renderConfig_.enableWater = (v == "1" || v == "true" || v == "on");
+        else if (k == "agx") renderConfig_.enableAgX = (v == "1" || v == "true" || v == "on");
+        else if (k == "wireframe") renderConfig_.wireframe = (v == "1" || v == "true" || v == "on");
+        else if (k == "inspector") renderConfig_.inspectorOpen = (v == "1" || v == "true" || v == "on");
+        else if (k == "spring") renderConfig_.springEnabled = (v == "1" || v == "true" || v == "on");
+        else if (k == "spring.rate") renderConfig_.springRate = std::stof(v);
+        else if (k == "water.closed") renderConfig_.closedBasinMode = (v == "1" || v == "true" || v == "on");
+        else if (k == "visor") {
+            renderConfig_.visorOpen = std::clamp(std::stof(v), 0.0f, 1.0f);
+            cliVisorOverride_ = true;
+        } else if (k == "glitch") {
+            renderConfig_.visorGlitch = std::clamp(std::stof(v), 0.0f, 1.0f);
+            cliVisorOverride_ = true;
+        } else if (k == "lightning") {
+            renderConfig_.lightningFlash = std::clamp(std::stof(v), 0.0f, 1.5f);
+            cliLightningOverride_ = (renderConfig_.lightningFlash > 0.0f);
+        } else if (k == "lightning.azimuth") {
+            renderConfig_.lightningAzimuth = std::stof(v);
+        } else if (k == "core.chassis") {
+            renderConfig_.coreChassis = std::clamp(std::stoi(v), 0, 3);
+            story_.State().coreChassis = renderConfig_.coreChassis;
+        } else if (k == "core.color") {
+            renderConfig_.coreColorTheme = std::clamp(std::stoi(v), 0, 3);
+            story_.State().coreColorTheme = renderConfig_.coreColorTheme;
+        } else if (k == "foundry.theme") {
+            renderConfig_.foundryTheme = std::clamp(std::stoi(v), 0, 3);
+            story_.State().foundryTheme = renderConfig_.foundryTheme;
+        } else if (k == "hub.preview") {
+            arcadeHub_.SetHighlightedExperience(std::clamp(std::stoi(v), 0, 1));
+        } else if (k == "hud") {
+            showGameHud_ = (v == "1" || v == "true" || v == "on");
+        } else if (k == "cine.demo") {
+            cliCineDemo_ = std::clamp(std::stoi(v), 0, 2);
+        } else if (k == "comm.demo") {
+            int c = std::stoi(v);
+            if (c == 1) {
+                story_.PushComm(story::Speaker::AEGIS, "A.E.G.I.S. // PRIORITY OVERRIDE",
+                    "Rogue unit KAI-0 detected. Initiating seismic tsunami purge across Veridia.", 12.0f, true);
+            } else if (c == 2) {
+                story_.PushComm(story::Speaker::KAI0, "KAI-0 // TETHER SEVERED",
+                    "Manual override online. Quench the breach into Obsidian before it hits the colony.", 12.0f, false);
+            } else if (c == 3) {
+                story_.PushComm(story::Speaker::LUX7, "LUX-7 // PRISM FOUNDRY LINK",
+                    "Eclipse Sovereign approaching Sector 0. Align Pentaprisms for Thermal-Shock!", 12.0f, true);
+            }
+        }
+    } catch (...) {
+        Logger::Instance().Warn("Failed to parse --set override: " + k + "=" + v);
+    }
+}
+
 void App::ApplyCliOverrides(const harness::CliOptions& cli) {
     renderConfig_.debugView = ParseDebugView(cli.initialView);
     for (const auto& [k, v] : cli.overrides) {
-        try {
-            if (k == "quality") {
-                if (v == "low" || v == "0") ApplyGraphicsQualityPreset(renderConfig_, GraphicsQuality::Low);
-                else if (v == "medium" || v == "med" || v == "1") ApplyGraphicsQualityPreset(renderConfig_, GraphicsQuality::Medium);
-                else if (v == "high" || v == "2") ApplyGraphicsQualityPreset(renderConfig_, GraphicsQuality::High);
-                else if (v == "ultra" || v == "3") ApplyGraphicsQualityPreset(renderConfig_, GraphicsQuality::Ultra);
-            } else if (k == "render.scale") {
-                renderConfig_.renderScale = std::clamp(std::stof(v), 0.50f, 1.0f);
-            } else if (k == "sun.azimuth") renderConfig_.sunAzimuthDeg = std::stof(v);
-            else if (k == "sun.elevation") renderConfig_.sunElevationDeg = std::stof(v);
-            else if (k == "sun.intensity") renderConfig_.sunIntensity = std::stof(v);
-            else if (k == "exposure") renderConfig_.exposure = std::stof(v);
-            else if (k == "csm") renderConfig_.enableCSM = (v == "1" || v == "true" || v == "on");
-            else if (k == "ibl") renderConfig_.enableIBL = (v == "1" || v == "true" || v == "on");
-            else if (k == "gtao") renderConfig_.enableGTAO = (v == "1" || v == "true" || v == "on");
-            else if (k == "bloom") renderConfig_.enableBloom = (v == "1" || v == "true" || v == "on");
-            else if (k == "foliage") renderConfig_.enableFoliage = (v == "1" || v == "true" || v == "on");
-            else if (k == "water") renderConfig_.enableWater = (v == "1" || v == "true" || v == "on");
-            else if (k == "agx") renderConfig_.enableAgX = (v == "1" || v == "true" || v == "on");
-            else if (k == "wireframe") renderConfig_.wireframe = (v == "1" || v == "true" || v == "on");
-            else if (k == "inspector") renderConfig_.inspectorOpen = (v == "1" || v == "true" || v == "on");
-            else if (k == "spring") renderConfig_.springEnabled = (v == "1" || v == "true" || v == "on");
-            else if (k == "spring.rate") renderConfig_.springRate = std::stof(v);
-            else if (k == "water.closed") renderConfig_.closedBasinMode = (v == "1" || v == "true" || v == "on");
-            else if (k == "visor") {
-                renderConfig_.visorOpen = std::clamp(std::stof(v), 0.0f, 1.0f);
-                cliVisorOverride_ = true;
-            } else if (k == "glitch") {
-                renderConfig_.visorGlitch = std::clamp(std::stof(v), 0.0f, 1.0f);
-                cliVisorOverride_ = true;
-            } else if (k == "lightning") {
-                renderConfig_.lightningFlash = std::clamp(std::stof(v), 0.0f, 1.5f);
-                cliLightningOverride_ = (renderConfig_.lightningFlash > 0.0f);
-            } else if (k == "lightning.azimuth") {
-                renderConfig_.lightningAzimuth = std::stof(v);
-            } else if (k == "core.chassis") {
-                renderConfig_.coreChassis = std::clamp(std::stoi(v), 0, 3);
-                story_.State().coreChassis = renderConfig_.coreChassis;
-            } else if (k == "core.color") {
-                renderConfig_.coreColorTheme = std::clamp(std::stoi(v), 0, 3);
-                story_.State().coreColorTheme = renderConfig_.coreColorTheme;
-            } else if (k == "foundry.theme") {
-                renderConfig_.foundryTheme = std::clamp(std::stoi(v), 0, 3);
-                story_.State().foundryTheme = renderConfig_.foundryTheme;
-            } else if (k == "hub.preview") {
-                arcadeHub_.SetHighlightedExperience(std::clamp(std::stoi(v), 0, 1));
-            } else if (k == "hud") {
-                showGameHud_ = (v == "1" || v == "true" || v == "on");
-            } else if (k == "cine.demo") {
-                cliCineDemo_ = std::clamp(std::stoi(v), 0, 2);
-            } else if (k == "comm.demo") {
-                int c = std::stoi(v);
-                if (c == 1) {
-                    story_.PushComm(story::Speaker::AEGIS, "A.E.G.I.S. // PRIORITY OVERRIDE",
-                        "Rogue unit KAI-0 detected. Initiating seismic tsunami purge across Veridia.", 12.0f, true);
-                } else if (c == 2) {
-                    story_.PushComm(story::Speaker::KAI0, "KAI-0 // TETHER SEVERED",
-                        "Manual override online. Quench the breach into Obsidian before it hits the colony.", 12.0f, false);
-                } else if (c == 3) {
-                    story_.PushComm(story::Speaker::LUX7, "LUX-7 // PRISM FOUNDRY LINK",
-                        "Eclipse Sovereign approaching Sector 0. Align Pentaprisms for Thermal-Shock!", 12.0f, true);
-                }
-            }
-        } catch (...) {
-            Logger::Instance().Warn("Failed to parse --set override: " + k + "=" + v);
-        }
+        ApplyOverrideKeyValue(k, v);
     }
 }
 
 void App::ScrollCallback(GLFWwindow* window, double /*xoffset*/, double yoffset) {
     if (auto* app = static_cast<App*>(glfwGetWindowUserPointer(window))) {
-        if (!app->inspector_.WantsMouse()) {
+        if (!app->inspector_.WantsMouse() || app->radialWheelOpen_) {
             app->pendingScroll_ += yoffset;
         }
     }
@@ -891,8 +1537,13 @@ void App::KeyCallback(GLFWwindow* window, int key, int /*scancode*/, int action,
 
     if (key == GLFW_KEY_TAB) {
         if (app->activeExp_ == ActiveExperience::Hub || app->inspector_.WantsKeyboard()) return;
+        const bool modalActive = app->showHelpModal_ || app->showCampaignMap_
+            || (app->activeExp_ == ActiveExperience::Primordia && app->director_.Mode() != game::GameMode::Playing)
+            || (app->activeExp_ == ActiveExperience::Helioclast && (app->helioSim_.Mode() != helioclast::HelioMode::Playing || app->helioSim_.IsRelicDraftOpen()));
+        if (!app->renderConfig_.inspectorOpen && modalActive) return;
         app->renderConfig_.inspectorOpen = !app->renderConfig_.inspectorOpen;
         if (app->renderConfig_.inspectorOpen) {
+            app->ClearInteractiveDragState();
             if (app->scoutPovActive_) {
                 app->ToggleScoutPov();
             }
@@ -911,12 +1562,12 @@ void App::KeyCallback(GLFWwindow* window, int key, int /*scancode*/, int action,
         app->requestReloadShaders_ = true;
         return;
     }
-    if (app->activeExp_ != ActiveExperience::Helioclast) {
+    if (app->activeExp_ == ActiveExperience::Primordia) {
         if (key == GLFW_KEY_F9)  { app->pendingDemoPreset_ = 9;  return; }
         if (key == GLFW_KEY_F10) { app->pendingDemoPreset_ = 10; return; }
         if (key == GLFW_KEY_F11) { app->pendingDemoPreset_ = 11; return; }
     }
-    if (key == GLFW_KEY_F12) {
+    if (key == GLFW_KEY_F12 && app->activeExp_ != ActiveExperience::Hub) {
         app->requestResetHero_ = true;
         return;
     }
@@ -937,9 +1588,13 @@ void App::KeyCallback(GLFWwindow* window, int key, int /*scancode*/, int action,
         if (app->activeExp_ == ActiveExperience::Helioclast) {
             if (app->helioHud_.CloseAudioPopover()) return;
             if (app->showHelpModal_) app->showHelpModal_ = false;
+            else if (app->helioSim_.IsRelicDraftOpen()) return;
             else if (app->helioPlacementKind_ >= 0) app->helioPlacementKind_ = -1;
             else if (app->helioSim_.SelectedConstructId() >= 0) app->helioSim_.SetSelectedConstruct(-1);
-            else app->helioSim_.TogglePause();
+            else {
+                app->ClearInteractiveDragState();
+                app->helioSim_.TogglePause();
+            }
             return;
         }
         if (app->radialWheelOpen_) {
@@ -963,6 +1618,7 @@ void App::KeyCallback(GLFWwindow* window, int key, int /*scancode*/, int action,
             app->activeExp_ = ActiveExperience::Hub;
             app->arcadeHub_.SetHighlightedExperience(1);
         } else {
+            app->ClearInteractiveDragState();
             app->director_.TogglePause();
         }
         return;
@@ -971,22 +1627,28 @@ void App::KeyCallback(GLFWwindow* window, int key, int /*scancode*/, int action,
     if (app->activeExp_ == ActiveExperience::Hub) return;
 
     if (key == GLFW_KEY_H && !app->renderConfig_.inspectorOpen && !app->inspector_.WantsKeyboard()) {
-        bool blockedByModal = false;
+        bool blockedByModal = app->showCampaignMap_;
         if (app->activeExp_ == ActiveExperience::Helioclast) {
-            blockedByModal = app->helioSim_.IsRelicDraftOpen()
-                          || app->helioSim_.Mode() == helioclast::HelioMode::Victory
-                          || app->helioSim_.Mode() == helioclast::HelioMode::Defeat;
+            blockedByModal = blockedByModal
+                          || app->helioSim_.IsRelicDraftOpen()
+                          || app->helioSim_.Mode() != helioclast::HelioMode::Playing;
         } else if (app->activeExp_ == ActiveExperience::Primordia) {
-            blockedByModal = app->director_.Mode() == game::GameMode::Victory
-                          || app->director_.Mode() == game::GameMode::Defeat;
+            blockedByModal = blockedByModal
+                          || app->director_.Mode() != game::GameMode::Playing;
         }
         if (!blockedByModal) {
             app->showHelpModal_ = !app->showHelpModal_;
+            if (app->showHelpModal_) app->ClearInteractiveDragState();
         }
         return;
     }
     if (key == GLFW_KEY_B && !app->renderConfig_.inspectorOpen && !app->inspector_.WantsKeyboard()) {
-        app->showAiOverlay_ = !app->showAiOverlay_;
+        bool blockedByModal = app->showHelpModal_ || app->showCampaignMap_
+            || (app->activeExp_ == ActiveExperience::Helioclast && (app->helioSim_.Mode() != helioclast::HelioMode::Playing || app->helioSim_.IsRelicDraftOpen()))
+            || (app->activeExp_ == ActiveExperience::Primordia && app->director_.Mode() != game::GameMode::Playing);
+        if (!blockedByModal) {
+            app->showAiOverlay_ = !app->showAiOverlay_;
+        }
         return;
     }
 
@@ -1137,7 +1799,7 @@ void App::ProcessInteractiveInput(double dt, bool allowViewportControl) {
         if (len > 1e-4f) {
             panDir /= len;
             float scale = static_cast<float>(dt) * (scoutPovActive_ ? 1.45f : 0.85f);
-            camera_.Pan(panDir.x * scale, panDir.y * scale);
+            camera_.Pan(panDir.x * scale, panDir.y * scale, static_cast<float>(dt));
             if (scoutPovActive_) {
                 float gh = renderer_.Heightfield().SampleHeight(camera_.Target().x, camera_.Target().z);
                 camera_.SetTargetY(std::max(gh, renderer_.Fluid().SeaLevel()) + 4.2f);
@@ -1146,62 +1808,23 @@ void App::ProcessInteractiveInput(double dt, bool allowViewportControl) {
         }
     }
 
-    if (!allowViewportControl && !orbiting_) {
-        pendingScroll_ = 0.0;
-        rmbWasDown_ = false;
-        rmbStartedEmpty_ = false;
-        wantInhale_ = false;
-        wantExhale_ = false;
-        leftShiftWasDown_ = false;
-        if (!radialToggleSticky_) radialWheelOpen_ = false;
-        return;
-    }
+    const bool primModalOpen = showHelpModal_ || showCampaignMap_ || cutsceneUi_.IsCutsceneOpen()
+        || inGameCine_.active || director_.Mode() != game::GameMode::Playing;
 
-    bool shiftHeld = (glfwGetKey(win, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS || glfwGetKey(win, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS);
-    bool altHeld   = (glfwGetKey(win, GLFW_KEY_LEFT_ALT) == GLFW_PRESS   || glfwGetKey(win, GLFW_KEY_RIGHT_ALT) == GLFW_PRESS);
-
-    if (allowViewportControl && std::abs(pendingScroll_) > 1e-4) {
-        if (shiftHeld && !renderConfig_.inspectorOpen) {
-            breath_.AdjustRadius(static_cast<float>(pendingScroll_) * 1.5f);
-            radialUsedScroll_ = true;
-            radialWheelOpen_ = false;
-        } else {
-            camera_.Zoom(static_cast<float>(pendingScroll_));
-        }
-        pendingScroll_ = 0.0;
-    }
-
-    if (allowKeyboardNav) {
-        // Standard PC God-Game Camera Rotate & Tilt:
-        //   Arrow keys always work; Q / E / R / F disabled while Inspector uses Q/E/R for ImGuizmo!
-        float yawKey = 0.0f, pitchKey = 0.0f;
-        const bool allowLetterOrbit = !renderConfig_.inspectorOpen;
-        if ((allowLetterOrbit && glfwGetKey(win, GLFW_KEY_Q) == GLFW_PRESS) || glfwGetKey(win, GLFW_KEY_LEFT) == GLFW_PRESS)  yawKey += 85.0f;
-        if ((allowLetterOrbit && glfwGetKey(win, GLFW_KEY_E) == GLFW_PRESS) || glfwGetKey(win, GLFW_KEY_RIGHT) == GLFW_PRESS) yawKey -= 85.0f;
-        if ((allowLetterOrbit && glfwGetKey(win, GLFW_KEY_R) == GLFW_PRESS) || glfwGetKey(win, GLFW_KEY_UP) == GLFW_PRESS)    pitchKey += 55.0f;
-        if ((allowLetterOrbit && glfwGetKey(win, GLFW_KEY_F) == GLFW_PRESS) || glfwGetKey(win, GLFW_KEY_DOWN) == GLFW_PRESS)  pitchKey -= 55.0f;
-        if (std::abs(yawKey) > 1e-3f || std::abs(pitchKey) > 1e-3f) {
-            camera_.Orbit(yawKey * static_cast<float>(dt), pitchKey * static_cast<float>(dt));
-            director_.Tutorial().movedCamera = true;
-        }
-    }
-
-    bool lmb = glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
-    bool rmb = glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
-    bool mmb = glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_MIDDLE) == GLFW_PRESS;
     double mx = 0.0, my = 0.0;
     glfwGetCursorPos(win, &mx, &my);
 
-    // Hold Left-Shift in Play mode -> Fast-Flick 8-Wedge Radial God-Wheel!
-    bool leftShiftDown = (glfwGetKey(win, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS);
-    if (!renderConfig_.inspectorOpen && !showHelpModal_ && !showCampaignMap_
-        && director_.Mode() == game::GameMode::Playing) {
-        if (leftShiftDown && !leftShiftWasDown_) {
+    // Handle Hold-Shift 8-Wedge Radial God-Wheel BEFORE the ImGui mouse-capture early return!
+    // Otherwise ##RadialWheelCapture sets WantsMouse() -> allowViewportControl=false on the very next frame,
+    // which would close & reopen the wheel at 60 Hz while Shift is held.
+    bool shiftHeld = (glfwGetKey(win, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS || glfwGetKey(win, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS);
+    if (!renderConfig_.inspectorOpen && !inspector_.WantsKeyboard() && !primModalOpen) {
+        if (shiftHeld && !leftShiftWasDown_) {
             radialWheelOpen_ = true;
             radialToggleSticky_ = false;
             radialUsedScroll_ = false;
             radialCenter_ = glm::vec2(static_cast<float>(mx), static_cast<float>(my));
-        } else if (!leftShiftDown && leftShiftWasDown_) {
+        } else if (!shiftHeld && leftShiftWasDown_) {
             if (radialWheelOpen_ && !radialToggleSticky_ && !radialUsedScroll_) {
                 int w = lastHoveredRadialWedge_;
                 if (w >= 0 && w < 5) {
@@ -1223,10 +1846,21 @@ void App::ProcessInteractiveInput(double dt, bool allowViewportControl) {
                 radialWheelOpen_ = false;
             }
         }
-    } else if (!radialToggleSticky_) {
-        radialWheelOpen_ = false;
+        // Allow Shift + Scroll to adjust brush radius cleanly even while the radial capture window is open
+        if (shiftHeld && std::abs(pendingScroll_) > 1e-4) {
+            breath_.AdjustRadius(static_cast<float>(pendingScroll_) * 1.5f);
+            radialUsedScroll_ = true;
+            radialWheelOpen_ = false;
+            pendingScroll_ = 0.0;
+        }
+        leftShiftWasDown_ = shiftHeld;
+    } else {
+        if (primModalOpen || renderConfig_.inspectorOpen) {
+            radialWheelOpen_ = false;
+            radialToggleSticky_ = false;
+        }
+        leftShiftWasDown_ = shiftHeld;
     }
-    leftShiftWasDown_ = leftShiftDown;
 
     if (!renderConfig_.inspectorOpen && (radialWheelOpen_ || showQuickSettings_)) {
         wantInhale_ = false;
@@ -1234,6 +1868,42 @@ void App::ProcessInteractiveInput(double dt, bool allowViewportControl) {
         orbiting_ = false;
         return;
     }
+
+    if (primModalOpen || (!allowViewportControl && !orbiting_)) {
+        if (primModalOpen) orbiting_ = false;
+        pendingScroll_ = 0.0;
+        rmbWasDown_ = false;
+        rmbStartedEmpty_ = false;
+        wantInhale_ = false;
+        wantExhale_ = false;
+        return;
+    }
+
+    bool altHeld = (glfwGetKey(win, GLFW_KEY_LEFT_ALT) == GLFW_PRESS || glfwGetKey(win, GLFW_KEY_RIGHT_ALT) == GLFW_PRESS);
+
+    if (allowViewportControl && std::abs(pendingScroll_) > 1e-4) {
+        camera_.Zoom(static_cast<float>(pendingScroll_));
+        pendingScroll_ = 0.0;
+    }
+
+    if (allowKeyboardNav) {
+        // Standard PC God-Game Camera Rotate & Tilt:
+        //   Arrow keys always work; Q / E / R / F disabled while Inspector uses Q/E/R for ImGuizmo!
+        float yawKey = 0.0f, pitchKey = 0.0f;
+        const bool allowLetterOrbit = !renderConfig_.inspectorOpen;
+        if ((allowLetterOrbit && glfwGetKey(win, GLFW_KEY_Q) == GLFW_PRESS) || glfwGetKey(win, GLFW_KEY_LEFT) == GLFW_PRESS)  yawKey += 85.0f;
+        if ((allowLetterOrbit && glfwGetKey(win, GLFW_KEY_E) == GLFW_PRESS) || glfwGetKey(win, GLFW_KEY_RIGHT) == GLFW_PRESS) yawKey -= 85.0f;
+        if ((allowLetterOrbit && glfwGetKey(win, GLFW_KEY_R) == GLFW_PRESS) || glfwGetKey(win, GLFW_KEY_UP) == GLFW_PRESS)    pitchKey += 55.0f;
+        if ((allowLetterOrbit && glfwGetKey(win, GLFW_KEY_F) == GLFW_PRESS) || glfwGetKey(win, GLFW_KEY_DOWN) == GLFW_PRESS)  pitchKey -= 55.0f;
+        if (std::abs(yawKey) > 1e-3f || std::abs(pitchKey) > 1e-3f) {
+            camera_.Orbit(yawKey * static_cast<float>(dt), pitchKey * static_cast<float>(dt));
+            director_.Tutorial().movedCamera = true;
+        }
+    }
+
+    bool lmb = glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
+    bool rmb = glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
+    bool mmb = glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_MIDDLE) == GLFW_PRESS;
 
     if (suppressMouseUntilRelease_) {
         if (!lmb && !rmb) {
@@ -1348,6 +2018,19 @@ bool App::RaycastHelioDeck(double mx, double my, glm::vec2& outXZ) const {
     return true;
 }
 
+bool App::RaycastHelioPlaneY(double mx, double my, float planeY, glm::vec2& outXZ) const {
+    glm::vec3 ro(0.0f), rd(0.0f);
+    if (!ComputeHelioMouseRay(mx, my, ro, rd)) return false;
+    if (std::abs(rd.y) < 0.015f) return false;
+    float t = (planeY - ro.y) / rd.y;
+    if (t <= 0.0f || t > 1800.0f) return false;
+    glm::vec2 hitXZ(ro.x + rd.x * t, ro.z + rd.z * t);
+    float len = glm::length(hitXZ);
+    if (len > 360.0f) hitXZ = (hitXZ / len) * 360.0f;
+    outXZ = hitXZ;
+    return true;
+}
+
 void App::ProcessHelioclastInput(double dt, bool allowViewportControl) {
     GLFWwindow* win = glContext_.Window();
     if (!win) return;
@@ -1376,15 +2059,18 @@ void App::ProcessHelioclastInput(double dt, bool allowViewportControl) {
             }
         }
     }
-    if (helioPendingOrbital_) {
+    if (helioPendingOrbital_ || helioPendingOrbitalFromHud_) {
+        const bool fromHud = helioPendingOrbitalFromHud_;
         helioPendingOrbital_ = false;
+        helioPendingOrbitalFromHud_ = false;
         if (canAct) {
             if (timeStep_.IsPaused()) timeStep_.SetPaused(false);
             glm::vec2 target(0.0f);
-            if (helioHoverValid_) {
+            bool hasTarget = false;
+            if (!fromHud && helioHoverValid_) {
                 target = helioHoverXZ_;
+                hasTarget = true;
             } else if (!helioSim_.Enemies().empty()) {
-                // HUD-button click fallback: strike active boss or enemy closest to Heart!
                 if (const auto* boss = helioSim_.ActiveBoss()) {
                     target = boss->posXZ;
                 } else {
@@ -1397,11 +2083,15 @@ void App::ProcessHelioclastInput(double dt, bool allowViewportControl) {
                         }
                     }
                 }
+                hasTarget = true;
             }
-            if (helioSim_.TriggerOrbitalStrike(target)) {
+            if (hasTarget && helioSim_.TriggerOrbitalStrike(target)) {
                 audio_.TriggerImpactBoom();
                 helioCamera_.AddTrauma(0.65f);
                 SpawnHelioAbilityBurst(helioRenderer_, target, glm::vec3(1.0f, 0.56f, 0.16f), 13.0f);
+            } else if (!hasTarget) {
+                story_.PushComm(story::Speaker::LUX7, "LUX-7 // NO HOSTILE LOCK",
+                    "Orbital Solar Strike standing by - wait for incoming enemies or hover your target point!", 3.2f, false);
             }
         }
     }
@@ -1448,7 +2138,7 @@ void App::ProcessHelioclastInput(double dt, bool allowViewportControl) {
         float pLen = glm::length(panDir);
         if (pLen > 1e-4f) {
             panDir /= pLen;
-            helioCamera_.Pan(panDir.x * static_cast<float>(dt) * 0.65f, panDir.y * static_cast<float>(dt) * 0.65f);
+            helioCamera_.Pan(panDir.x * static_cast<float>(dt) * 0.65f, panDir.y * static_cast<float>(dt) * 0.65f, static_cast<float>(dt));
         }
 
         float rotDir = 0.0f;
@@ -1465,8 +2155,11 @@ void App::ProcessHelioclastInput(double dt, bool allowViewportControl) {
         }
     }
 
+    const bool helioModalOpen = showHelpModal_ || cutsceneUi_.IsCutsceneOpen() || inGameCine_.active
+        || helioSim_.IsRelicDraftOpen() || helioSim_.Mode() != helioclast::HelioMode::Playing;
     const bool activeHelioDrag = orbiting_ || helioDraggingAim_ || helioDraggingConstructId_ >= 0;
-    if (!allowViewportControl && !activeHelioDrag) {
+    if (helioModalOpen || (!allowViewportControl && !activeHelioDrag)) {
+        if (helioModalOpen) ClearInteractiveDragState();
         pendingScroll_ = 0.0;
         helioLmbWasDown_ = (glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS);
         helioRmbCancelActive_ = false;
@@ -1562,33 +2255,37 @@ void App::ProcessHelioclastInput(double dt, bool allowViewportControl) {
                 }
             }
         } else {
+            // Find closest construct hit so tight aim-orb radius doesn't steal clicks on a closer adjacent construct!
+            int picked = -1;
+            float bestConstructT = 1e9f;
+            if (hasRay) {
+                for (const auto& c : helioSim_.Constructs()) {
+                    float t = 0.0f;
+                    if (RaySphereHit(mouseRo, mouseRd, glm::vec3(c.posXZ.x, 1.8f, c.posXZ.y), 3.1f, t) && t < bestConstructT) {
+                        bestConstructT = t;
+                        picked = c.id;
+                    }
+                }
+            }
+
             bool startedAim = false;
             if (const auto* sel = helioSim_.FindConstruct(helioSim_.SelectedConstructId())) {
                 glm::vec2 aimPt(0.0f);
                 if (helioSim_.ComputeAimHandlePosXZ(*sel, aimPt)) {
-                    float hitT = 0.0f;
-                    bool sphereHit = hasRay && RaySphereHit(mouseRo, mouseRd, glm::vec3(aimPt.x, 2.2f, aimPt.y), 2.4f, hitT);
-                    bool planeHit  = helioHoverValid_ && glm::length(helioHoverXZ_ - aimPt) <= 3.8f;
-                    if (sphereHit || planeHit) {
+                    float aimHitT = 1e9f;
+                    bool sphereHit = hasRay && RaySphereHit(mouseRo, mouseRd, glm::vec3(aimPt.x, 2.2f, aimPt.y), 2.1f, aimHitT);
+                    glm::vec2 aimPlaneHit(0.0f);
+                    bool planeHit = RaycastHelioPlaneY(mx, my, 2.2f, aimPlaneHit) && glm::length(aimPlaneHit - aimPt) <= 2.9f;
+                    bool blockedByCloserOther = (picked >= 0 && picked != sel->id && bestConstructT + 0.5f < aimHitT);
+                    if ((sphereHit || planeHit) && !blockedByCloserOther) {
                         helioDraggingAim_ = true;
                         startedAim = true;
                     }
                 }
             }
             if (!startedAim) {
-                int picked = -1;
-                if (hasRay) {
-                    float bestT = 1e9f;
-                    for (const auto& c : helioSim_.Constructs()) {
-                        float t = 0.0f;
-                        if (RaySphereHit(mouseRo, mouseRd, glm::vec3(c.posXZ.x, 1.8f, c.posXZ.y), 3.3f, t) && t < bestT) {
-                            bestT = t;
-                            picked = c.id;
-                        }
-                    }
-                }
                 if (picked < 0 && helioHoverValid_) {
-                    picked = helioSim_.PickConstructAt(helioHoverXZ_, 4.6f);
+                    picked = helioSim_.PickConstructAt(helioHoverXZ_, 4.4f);
                 }
                 helioSim_.SetSelectedConstruct(picked);
                 if (picked >= 0) {
@@ -1599,41 +2296,42 @@ void App::ProcessHelioclastInput(double dt, bool allowViewportControl) {
                 }
             }
         }
-    } else if (lmb && helioHoverValid_) {
+    } else if (lmb) {
         if (helioDraggingAim_ && helioSim_.SelectedConstructId() >= 0) {
-            if (const auto* sel = helioSim_.FindConstruct(helioSim_.SelectedConstructId())) {
-                glm::vec2 d = helioHoverXZ_ - sel->posXZ;
-                if (glm::length(d) > 0.4f) {
-                    float targetYaw = std::atan2(d.y, d.x);
-                    if (sel->kind == helioclast::ConstructKind::HeliostatMirror) {
-                        // Direct-aim reflected laser toward cursor using angle bisector n = normalize(R - I)!
-                        float bestPow = -1.0f;
-                        glm::vec2 inDir(0.0f);
-                        for (const auto& b : helioSim_.Beams()) {
-                            if (b.sourceConstructId != sel->id
-                                && glm::length(b.endXZ - sel->posXZ) <= sel->radius + 0.85f) {
-                                glm::vec2 bd = b.endXZ - b.startXZ;
-                                float blen = glm::length(bd);
-                                if (blen > 0.1f && b.power > bestPow) {
-                                    bestPow = b.power;
-                                    inDir = bd / blen;
+            glm::vec2 aimWorldXZ(0.0f);
+            if (RaycastHelioPlaneY(mx, my, 2.2f, aimWorldXZ)) {
+                if (const auto* sel = helioSim_.FindConstruct(helioSim_.SelectedConstructId())) {
+                    glm::vec2 d = aimWorldXZ - sel->posXZ;
+                    if (glm::length(d) > 0.35f) {
+                        float targetYaw = std::atan2(d.y, d.x);
+                        if (sel->kind == helioclast::ConstructKind::HeliostatMirror) {
+                            // Direct-aim reflected laser toward cursor using angle bisector n = normalize(R - I)!
+                            float bestPow = -1.0f;
+                            glm::vec2 inDir(0.0f);
+                            for (const auto& b : helioSim_.Beams()) {
+                                if (b.hitConstructId == sel->id && b.sourceConstructId != sel->id) {
+                                    glm::vec2 bd = b.endXZ - b.startXZ;
+                                    float blen = glm::length(bd);
+                                    if (blen > 0.1f && b.power > bestPow) {
+                                        bestPow = b.power;
+                                        inDir = bd / blen;
+                                    }
                                 }
                             }
-                        }
-                        if (bestPow > 0.0f) {
-                            glm::vec2 desiredOut = glm::normalize(d);
-                            glm::vec2 bisector = desiredOut - inDir;
-                            if (glm::length(bisector) <= 0.08f) {
-                                // Grazing straight-through (desiredOut ~= +inDir): mirror normal is perpendicular to inDir (never flip 180°!)
-                                bisector = glm::vec2(-inDir.y, inDir.x);
+                            if (bestPow > 0.0f) {
+                                glm::vec2 desiredOut = glm::normalize(d);
+                                glm::vec2 bisector = desiredOut - inDir;
+                                if (glm::length(bisector) <= 0.08f) {
+                                    bisector = glm::vec2(-inDir.y, inDir.x);
+                                }
+                                targetYaw = std::atan2(bisector.y, bisector.x);
                             }
-                            targetYaw = std::atan2(bisector.y, bisector.x);
                         }
+                        helioSim_.SetConstructYaw(sel->id, targetYaw);
                     }
-                    helioSim_.SetConstructYaw(sel->id, targetYaw);
                 }
             }
-        } else if (helioDraggingConstructId_ >= 0) {
+        } else if (helioDraggingConstructId_ >= 0 && helioHoverValid_) {
             double distPx = std::hypot(mx - helioDragStartX_, my - helioDragStartY_);
             if (distPx >= 6.0) {
                 helioDragExceededDeadzone_ = true;
@@ -1670,10 +2368,7 @@ void App::ExecuteScriptCommands(
                 renderConfig_.inspectorOpen = cmd.flag;
                 break;
             case harness::ScriptCmdType::SetParam: {
-                harness::CliOptions tmp;
-                tmp.overrides[cmd.textA] = cmd.textB;
-                tmp.initialView = cli.initialView;
-                ApplyCliOverrides(tmp);
+                ApplyOverrideKeyValue(cmd.textA, cmd.textB);
                 break;
             }
             case harness::ScriptCmdType::WaterMode:
@@ -1852,6 +2547,7 @@ int App::Run(const harness::CliOptions& cli) {
 
     if (!renderer_.Initialize(shaders_, cli.width, cli.height)) {
         Logger::Instance().Error("SceneRenderer initialization failed");
+        ShutdownAll();
         return 1;
     }
 
@@ -1863,34 +2559,42 @@ int App::Run(const harness::CliOptions& cli) {
 
     if (!helioRenderer_.Initialize(shaders_, cli.width, cli.height)) {
         Logger::Instance().Error("HelioclastRenderer initialization failed");
+        ShutdownAll();
         return 1;
     }
     helioSim_.Initialize(cli.arena, cli.sandbox);
+    hubPreviewHelioSim_.Initialize(0, true);
+    cutsceneHelioSim_.Initialize(0, true);
     helioCamera_.SetPanBounds(95.0f);
     helioCamera_.SetScoutMinPitch(2.0f);
     helioCamera_.SetLookTarget(glm::vec3(0.0f, 1.0f, 0.0f), 124.0f, 28.0f, 44.0f);
     helioCamera_.SetViewport(cli.width, cli.height);
+    cutsceneCamera_.SetViewport(cli.width, cli.height);
 
     arcadeHub_.LoadProfile();
     arcadeHub_.SetActiveTab(cli.hubTab);
     if (cli.headless) {
         ApplyGraphicsQualityPreset(renderConfig_, GraphicsQuality::High);
-    } else if (arcadeHub_.Profile().savedGraphicsQuality >= 0 && arcadeHub_.Profile().savedGraphicsQuality <= 3) {
-        ApplyGraphicsQualityPreset(renderConfig_, static_cast<GraphicsQuality>(arcadeHub_.Profile().savedGraphicsQuality));
     } else {
-        const GraphicsQuality autoQ = DetectRecommendedQuality(glContext_.Vendor(), glContext_.Renderer());
-        ApplyGraphicsQualityPreset(renderConfig_, autoQ);
-        Logger::Instance().Info(
-            std::string("Auto-detected Graphics Quality: ") + GraphicsQualityName(autoQ) +
-            " (3D Scale " + std::to_string(static_cast<int>(std::lround(renderConfig_.renderScale * 100.0f))) +
-            "%, CSM " + std::to_string(renderConfig_.csmResolution) + "px) for GPU: " + glContext_.Renderer());
+        if (arcadeHub_.Profile().savedGraphicsQuality >= 0 && arcadeHub_.Profile().savedGraphicsQuality <= 3) {
+            ApplyGraphicsQualityPreset(renderConfig_, static_cast<GraphicsQuality>(arcadeHub_.Profile().savedGraphicsQuality));
+        } else {
+            const GraphicsQuality autoQ = DetectRecommendedQuality(glContext_.Vendor(), glContext_.Renderer());
+            ApplyGraphicsQualityPreset(renderConfig_, autoQ);
+            Logger::Instance().Info(
+                std::string("Auto-detected Graphics Quality: ") + GraphicsQualityName(autoQ) +
+                " (3D Scale " + std::to_string(static_cast<int>(std::lround(renderConfig_.renderScale * 100.0f))) +
+                "%, CSM " + std::to_string(renderConfig_.csmResolution) + "px) for GPU: " + glContext_.Renderer());
+        }
+        if (arcadeHub_.Profile().hasSavedAudio) {
+            renderConfig_.audioMuted = arcadeHub_.Profile().savedAudioMuted;
+            renderConfig_.masterVolume = arcadeHub_.Profile().savedMasterVolume;
+            renderConfig_.musicVolume = arcadeHub_.Profile().savedMusicVolume;
+        }
     }
     story_.State().Load();
     story_.State().SyncToConfig(renderConfig_);
     cutsceneUi_.Initialize();
-    if (cli.initialCutscene >= 0) {
-        cutsceneUi_.StartCutscene(cli.initialCutscene);
-    }
     if (cli.aiVision) showAiOverlay_ = true;
     if (cli.bossShowcase) {
         helioSim_.SpawnShowcaseBossRig();
@@ -1912,6 +2616,7 @@ int App::Run(const harness::CliOptions& cli) {
 
     if (cli.gameMode == "helioclast") {
         activeExp_ = ActiveExperience::Helioclast;
+        helioSessionDirty_ = !cli.sandbox && !cli.bossShowcase;
     } else if (cli.gameMode == "hub") {
         activeExp_ = ActiveExperience::Hub;
     } else if (cli.gameMode == "primordia" || cli.headless || !cli.scriptPath.empty() || cli.level != "L01") {
@@ -1944,6 +2649,9 @@ int App::Run(const harness::CliOptions& cli) {
         if (activeExp_ == ActiveExperience::Helioclast) ApplyHelioclastStoryPerks(false);
         else if (activeExp_ == ActiveExperience::Primordia) ApplyPrimordiaStoryPerks(false);
     }
+    if (cli.initialCutscene >= 0) {
+        BeginStoryCutscene(cli.initialCutscene, 0, true);
+    }
     if (cli.startScoutPov) {
         ToggleScoutPov();
     }
@@ -1962,6 +2670,7 @@ int App::Run(const harness::CliOptions& cli) {
     if (!cli.scriptPath.empty()) {
         if (!scriptRunner.LoadFromFile(cli.scriptPath)) {
             Logger::Instance().Error("Failed to load harness script: " + cli.scriptPath);
+            ShutdownAll();
             return 1;
         }
         Logger::Instance().Info("Loaded harness script: " + cli.scriptPath +
@@ -1989,36 +2698,23 @@ int App::Run(const harness::CliOptions& cli) {
         int fbW = glContext_.FramebufferWidth();
         int fbH = glContext_.FramebufferHeight();
         if (fbW <= 0 || fbH <= 0) {
-            if (audio_.IsRunning()) {
-                audio::AudioTelemetry silent;
-                silent.masterVolume = 0.0f;
-                silent.musicVolume = 0.0f;
-                audio_.UpdateTelemetry(silent);
-            }
-            if (!cli.headless) {
+            if (cli.headless) {
+                fbW = std::max(64, cli.width);
+                fbH = std::max(64, cli.height);
+            } else {
+                if (audio_.IsRunning()) {
+                    audio::AudioTelemetry silent;
+                    silent.masterVolume = 0.0f;
+                    silent.musicVolume = 0.0f;
+                    audio_.UpdateTelemetry(silent);
+                }
                 glfwWaitEventsTimeout(0.05);
+                prevWallTime = glfwGetTime();
+                continue;
             }
-            prevWallTime = glfwGetTime();
-            continue;
         }
 
         if (!cli.headless) {
-            // Synchronize real spoken voiceover WAVs with Illustrated Story Cutscene slides!
-            if (cutsceneUi_.IsCutsceneOpen() && !cutsceneUi_.IsShowingDecision()) {
-                int cid = cutsceneUi_.CurrentCutsceneId();
-                int sid = cutsceneUi_.CurrentSlideIdx();
-                if (cid != lastVoicedCutsceneId_ || sid != lastVoicedSlideIdx_) {
-                    lastVoicedCutsceneId_ = cid;
-                    lastVoicedSlideIdx_ = sid;
-                    std::string wav = "cut_" + std::to_string(cid) + "_s" + std::to_string(sid) + ".wav";
-                    audio_.PlayVoiceWav(wav);
-                }
-            } else if (lastVoicedCutsceneId_ != -1) {
-                lastVoicedCutsceneId_ = -1;
-                lastVoicedSlideIdx_ = -1;
-                if (!inGameCine_.active) audio_.StopVoice();
-            }
-
             hotReloadPollTimer_ += rawDt;
             if (hotReloadPollTimer_ >= 0.5) {
                 hotReloadPollTimer_ = 0.0;
@@ -2060,15 +2756,12 @@ int App::Run(const harness::CliOptions& cli) {
             armedPowerSlot_ = -1;
             if (activeExp_ == ActiveExperience::Primordia
                 && director_.Mode() == game::GameMode::Playing
-                && !timeStep_.IsPaused()
+                && !cutsceneUi_.IsCutsceneOpen()
                 && !inGameCine_.active) {
+                if (timeStep_.IsPaused()) timeStep_.SetPaused(false);
                 const auto& bs = breath_.State();
                 if (director_.TriggerTotemPower(slot, bs.cursorXZ.x, bs.cursorXZ.y, renderConfig_)) {
                     audio_.TriggerChime(false);
-                    if (slot == 4) {
-                        camera_.AddTrauma(0.75f);
-                        audio_.TriggerImpactBoom();
-                    }
                 }
             }
         }
@@ -2085,6 +2778,38 @@ int App::Run(const harness::CliOptions& cli) {
             if (!due.empty()) {
                 ExecuteScriptCommands(due, cli, capturedScreenshots);
             }
+        }
+
+        // =====================================================================
+        // REAL-TIME 3D MOTION STORY CUTSCENE THEATER (100% Isolated from HUD!)
+        // =====================================================================
+        if (cutsceneUi_.IsCutsceneOpen()) {
+            if (cli.headless) {
+                timeStep_.StepDeterministicTick();
+            } else {
+                timeStep_.BeginFrame(rawDt);
+                while (timeStep_.ConsumeTick()) {}
+            }
+            const float cdt = cli.headless ? static_cast<float>(TimeStep::kFixedDt) : static_cast<float>(rawDt);
+            story::CutsceneActions cutAct{};
+            RenderLiveStoryCutscene(cdt, fbW, fbH, cli.headless, cutAct);
+
+            while (nextCaptureIdx < cli.captureTicks.size() && timeStep_.TickCount() >= cli.captureTicks[nextCaptureIdx]) {
+                uint64_t capTick = cli.captureTicks[nextCaptureIdx++];
+                std::filesystem::path outPath = std::filesystem::path(cli.outDir) / ("tick_" + std::to_string(capTick) + ".png");
+                if (harness::CaptureBackbufferToPng(fbW, fbH, outPath)) {
+                    capturedScreenshots.push_back(outPath.string());
+                }
+            }
+            MaybeCaptureSequenceFrame(cli, fbW, fbH, true, capturedScreenshots);
+
+            if (cutAct.finished || cutAct.skipped) {
+                FinishStoryCutscene(cutAct, cli.headless);
+                prevWallTime = glfwGetTime();
+            }
+            glContext_.SwapBuffers();
+            if (cli.ticks > 0 && timeStep_.TickCount() >= cli.ticks) break;
+            continue;
         }
 
         // =====================================================================
@@ -2138,12 +2863,13 @@ int App::Run(const harness::CliOptions& cli) {
                 renderer_.RenderFrame(camera_, renderConfig_, timeStep_.SimTime(), shaders_, profiler_);
                 profiler_.EndFrame();
             } else {
+                hubPreviewHelioSim_.StepTick(cdt * 0.25f, -1, true);
                 helioRenderer_.Resize(rw, rh);
                 renderer_.PostFx().Resize(rw, rh);
                 helioCamera_.SetViewport(fbW, fbH);
                 helioCamera_.Orbit(cdt * 8.0f, 0.0f);
                 helioCamera_.Update(cdt);
-                helioRenderer_.RenderFrame(helioSim_, helioCamera_, renderConfig_, timeStep_.SimTime(), shaders_, renderer_.PostFx(), nullptr);
+                helioRenderer_.RenderFrame(hubPreviewHelioSim_, helioCamera_, renderConfig_, timeStep_.SimTime(), shaders_, renderer_.PostFx(), nullptr);
             }
 
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -2155,50 +2881,11 @@ int App::Run(const harness::CliOptions& cli) {
             else helioRenderer_.BlitLdrToSwapchain(fbW, fbH);
 
             inspector_.BeginFrame();
-            hub::HubActions hubAct{};
-            if (!cutsceneUi_.IsCutsceneOpen()) {
-                hubAct = arcadeHub_.Draw(renderConfig_, story_.State(), inspector_.Fonts(), director_.NextUnclearedLevelIndex());
-            }
-            story::CutsceneActions cutAct{};
-            if (cutsceneUi_.IsCutsceneOpen()) {
-                cutAct = cutsceneUi_.DrawCutscene(cdt, inspector_.Fonts(), story_.State());
-            }
-            {
-                auto pend = cutsceneUi_.ConsumePendingActions();
-                cutAct.finished |= pend.finished;
-                cutAct.skipped  |= pend.skipped;
-            }
+            hub::HubActions hubAct = arcadeHub_.Draw(renderConfig_, story_.State(), inspector_.Fonts(), director_.NextUnclearedLevelIndex());
             inspector_.EndFrame();
 
-            if (cutAct.decisionAct == 1 && cutAct.decisionChoice > 0) {
-                story_.State().act1Choice = cutAct.decisionChoice;
-                if (!cli.headless) story_.State().Save();
-                audio_.TriggerChime(false);
-            } else if (cutAct.decisionAct == 2 && cutAct.decisionChoice > 0) {
-                story_.State().act2Choice = cutAct.decisionChoice;
-                if (!cli.headless) story_.State().Save();
-                audio_.TriggerChime(false);
-            }
-            if (cutAct.finished || cutAct.skipped) {
-                if (pendingPostCutsceneAction_ > 0) {
-                    story_.State().prologueSeen = true;
-                    if (!cli.headless) story_.State().Save();
-                }
-                if (pendingPostCutsceneAction_ == 1) {
-                    pendingPostCutsceneAction_ = 0;
-                    hubAct.launchPrimordia = true;
-                    hubAct.primordiaLevel = "L01";
-                } else if (pendingPostCutsceneAction_ == 2) {
-                    pendingPostCutsceneAction_ = 0;
-                    hubAct.launchHelioclast = true;
-                    hubAct.helioArena = 0;
-                }
-            }
-
             if (hubAct.playStoryPrologue) {
-                cutsceneUi_.StartCutscene(0);
-                // Cutscene 0 ends with KAI-0 defecting on Veridia's surface -> always launch Act I (PRIMORDIA L01)!
-                pendingPostCutsceneAction_ = 1;
+                BeginStoryCutscene(0, 1, false);
                 audio_.TriggerChime(false);
             }
             if (hubAct.newStoryFromStart) {
@@ -2211,12 +2898,17 @@ int App::Run(const harness::CliOptions& cli) {
                 story_.State().act2Choice = 0;
                 if (!cli.headless) story_.State().Save();
                 director_.ResetProgress();
+                helioSim_.Initialize(0, false);
+                helioRecordedBosses_ = 0;
+                helioSessionDirty_ = false;
+                hud_.ResetTransientState(true);
+                helioHud_.ResetTransientState(true);
                 arcadeHub_.Profile().primordiaStars = 0;
                 arcadeHub_.Profile().helioBestWave = 0;
                 arcadeHub_.Profile().helioBossesDefeated = 0;
+                arcadeHub_.Profile().helioHighScore = 0;
                 if (!cli.headless) arcadeHub_.SaveProfile();
-                cutsceneUi_.StartCutscene(0);
-                pendingPostCutsceneAction_ = 1;
+                BeginStoryCutscene(0, 1, false);
                 audio_.TriggerChime(false);
             }
             if (hubAct.continueStory) {
@@ -2225,8 +2917,7 @@ int App::Run(const harness::CliOptions& cli) {
                 const bool act2Done = (arcadeHub_.Profile().helioBossesDefeated >= 1 || arcadeHub_.Profile().helioBestWave >= 5);
                 const bool storyDone = story_.State().epilogueSeen || (nextSec >= 12 && act2Done);
                 if (storyDone) {
-                    cutsceneUi_.StartCutscene(4);
-                    pendingPostCutsceneAction_ = 0;
+                    BeginStoryCutscene(4, 0, true);
                 } else if (!act1Done) {
                     char lid[16];
                     std::snprintf(lid, sizeof(lid), "L%02d", nextSec + 1);
@@ -2236,8 +2927,7 @@ int App::Run(const harness::CliOptions& cli) {
                     if (!story_.State().act2TwistSeen) {
                         story_.State().act2TwistSeen = true;
                         if (!cli.headless) story_.State().Save();
-                        cutsceneUi_.StartCutscene(1);
-                        pendingPostCutsceneAction_ = 2; // Shifts straight into HELIOCLAST (Act II) after Betrayal Twist!
+                        BeginStoryCutscene(1, 2, false);
                     } else {
                         hubAct.launchHelioclast = true;
                         hubAct.helioArena = 0;
@@ -2251,22 +2941,21 @@ int App::Run(const harness::CliOptions& cli) {
                 audio_.TriggerChime(false);
             }
             if (hubAct.replayCutsceneId >= 0) {
-                cutsceneUi_.StartCutscene(hubAct.replayCutsceneId);
-                pendingPostCutsceneAction_ = 0;
+                BeginStoryCutscene(hubAct.replayCutsceneId, 0, true);
                 audio_.TriggerChime(false);
             }
             if (hubAct.setDecisionAct == 1 && hubAct.setDecisionChoice > 0) {
                 story_.State().act1Choice = hubAct.setDecisionChoice;
-                story_.State().Save();
+                if (!cli.headless) story_.State().Save();
                 audio_.TriggerLaserSnap();
             } else if (hubAct.setDecisionAct == 2 && hubAct.setDecisionChoice > 0) {
                 story_.State().act2Choice = hubAct.setDecisionChoice;
-                story_.State().Save();
+                if (!cli.headless) story_.State().Save();
                 audio_.TriggerLaserSnap();
             }
             if (hubAct.customizationChanged) {
                 story_.State().SyncFromConfig(renderConfig_);
-                story_.State().Save();
+                if (!cli.headless) story_.State().Save();
                 audio_.TriggerLaserSnap();
             }
 
@@ -2280,53 +2969,32 @@ int App::Run(const harness::CliOptions& cli) {
             }
 
             if (hubAct.launchHelioclast) {
-                FlushProfileStats(false);
-                ResetTransientSessionState();
-                hangPreviewWasPrim_ = false;
-                renderConfig_.inspectorOpen = false;
-                helioRecordedBosses_ = 0;
-                helioRenderer_.ClearParticles();
-                if (hubAct.helioBossShowcase) {
-                    helioSim_.SpawnShowcaseBossRig();
-                    helioCamera_.SetLookTarget(glm::vec3(0.0f, 1.0f, 0.0f), 142.0f, 34.0f, 44.0f);
-                } else if (hubAct.helioAiArena) {
-                    helioSim_.GenerateAIArena(aiArenaCounter_++, hubAct.helioSandbox);
-                    helioCamera_.SetLookTarget(glm::vec3(0.0f, 1.0f, 0.0f), 124.0f, 28.0f, 44.0f);
-                } else {
-                    helioSim_.Initialize(hubAct.helioArena, hubAct.helioSandbox);
-                    helioCamera_.SetLookTarget(glm::vec3(0.0f, 1.0f, 0.0f), 124.0f, 28.0f, 44.0f);
-                }
-                ApplyHelioclastStoryPerks(cli.headless);
-                if (!cli.headless && !hubAct.helioSandbox && !hubAct.helioBossShowcase && !story_.State().orbitalIntroSeen) {
-                    story_.State().orbitalIntroSeen = true;
-                    story_.State().Save();
-                    cutsceneUi_.StartCutscene(2);
-                }
-                TriggerVisorAwakening("ORBITAL FRONT // PRISM FOUNDRY", cli.headless);
-                if (!cli.headless) {
-                    if (hubAct.helioBossShowcase) {
-                        story_.PushComm(story::Speaker::AEGIS, "A.E.G.I.S. // ECLIPSE SOVEREIGN",
-                            "Solar Heart shield failure imminent. Rogue unit LUX-7 will be dismantled.", 6.5f, true);
-                    } else {
-                        story_.PushComm(story::Speaker::LUX7, "LUX-7 // FOUNDRY LINK ONLINE",
-                            "Solar emitter locked. Aim Mirrors and split beams with Prisms to hold the orbital lanes!", 6.0f, false);
-                    }
-                }
-                activeExp_ = ActiveExperience::Helioclast;
-                audio_.TriggerChime(true);
+                LaunchHelioclastSession(
+                    hubAct.helioArena, hubAct.helioSandbox, hubAct.helioBossShowcase,
+                    hubAct.helioAiArena, cli.headless, true);
                 prevWallTime = glfwGetTime();
             } else if (hubAct.launchPrimordia) {
-                ResetTransientSessionState();
-                hangPreviewWasPrim_ = false;
-                renderConfig_.inspectorOpen = false;
-                activeExp_ = ActiveExperience::Primordia;
                 if (hubAct.primordiaDemoPreset != 0) {
+                    ResetTransientSessionState();
+                    hangPreviewWasPrim_ = false;
+                    renderConfig_.inspectorOpen = false;
+                    activeExp_ = ActiveExperience::Primordia;
                     director_.SetMode(game::GameMode::Playing);
                     ActivateDemoPreset(hubAct.primordiaDemoPreset);
+                    ApplyPrimordiaStoryPerks(cli.headless);
                 } else if (hubAct.primordiaAiIslandStyle >= 0) {
+                    ResetTransientSessionState();
+                    hangPreviewWasPrim_ = false;
+                    renderConfig_.inspectorOpen = false;
+                    activeExp_ = ActiveExperience::Primordia;
                     StartAIIslandAndRebuild(static_cast<sim::IslandAIStyle>(std::clamp(hubAct.primordiaAiIslandStyle, 0, 2)));
                     FocusCameraOnLevelStart();
+                    TriggerVisorAwakening("VERIDIA SURFACE // AI SECTOR", cli.headless);
                 } else if (hubAct.primordiaSandbox) {
+                    ResetTransientSessionState();
+                    hangPreviewWasPrim_ = false;
+                    renderConfig_.inspectorOpen = false;
+                    activeExp_ = ActiveExperience::Primordia;
                     static constexpr sim::IslandArchetype kArchs[4] = {
                         sim::IslandArchetype::CanyonWaterfalls,
                         sim::IslandArchetype::TwinCalderas,
@@ -2337,34 +3005,26 @@ int App::Run(const harness::CliOptions& cli) {
                               ? kArchs[hubAct.primordiaSandboxArchetype]
                               : sim::IslandArchetype::CanyonWaterfalls;
                     StartSandboxAndRebuild(arch, currentSeed_);
+                    ApplyPrimordiaStoryPerks(cli.headless);
                     FocusCameraOnLevelStart();
+                    TriggerVisorAwakening("VERIDIA SURFACE // SANDBOX", cli.headless);
                 } else if (hubAct.primordiaCampaignMap) {
+                    ResetTransientSessionState();
+                    hangPreviewWasPrim_ = false;
+                    renderConfig_.inspectorOpen = false;
+                    activeExp_ = ActiveExperience::Primordia;
                     director_.SetMode(game::GameMode::MainMenu);
                     showCampaignMap_ = true;
                 } else {
-                    LoadLevelAndRebuild(hubAct.primordiaLevel, false, 0);
-                    director_.Tutorial().guidedActive = (!cli.headless && hubAct.primordiaLevel == "L01");
-                    director_.Tutorial().guidedStep = 0;
-                    FocusCameraOnLevelStart();
+                    LaunchPrimordiaSector(hubAct.primordiaLevel, cli.headless, false);
                 }
-                ApplyPrimordiaStoryPerks(cli.headless);
-                if (!hubAct.primordiaCampaignMap) {
-                    TriggerVisorAwakening("VERIDIA SURFACE // UNIT KAI-0", cli.headless);
-                    if (!cli.headless && hubAct.primordiaDemoPreset == 0 && !hubAct.primordiaSandbox && hubAct.primordiaAiIslandStyle < 0) {
-                        StartPrimordiaIntroCinematic(false);
-                    }
-                    if (!cli.headless) {
-                        story_.PushComm(story::Speaker::KAI0, "KAI-0 // DIRECTORATE TETHER SEVERED",
-                            "Geo-Core actuators free. Protect the colonists and bring every Terra-Relay online. Press [F2] for Scout POV!", 6.2f, false);
-                    }
-                }
-                audio_.TriggerChime(true);
                 prevWallTime = glfwGetTime();
             } else if (hubAct.openHelioInspector) {
                 FlushProfileStats(false);
                 ResetTransientSessionState();
                 hangPreviewWasPrim_ = false;
                 helioRecordedBosses_ = 0;
+                helioSessionDirty_ = false;
                 helioRenderer_.ClearParticles();
                 helioSim_.Initialize(0, true);
                 helioCamera_.SetLookTarget(glm::vec3(0.0f, 1.0f, 0.0f), 124.0f, 28.0f, 44.0f);
@@ -2412,7 +3072,7 @@ int App::Run(const harness::CliOptions& cli) {
             if (inGameCine_.active && inGameCine_.kind == 2) {
                 StepInGameCinematic(helioCdt);
             } else {
-                helioCamera_.Update(static_cast<float>(rawDt));
+                helioCamera_.Update(helioCdt);
             }
             StepCinematicAtmosphere(helioCdt, cli.headless);
             if (std::abs(scriptOrbitYaw_) > 1e-5f || std::abs(scriptOrbitPitch_) > 1e-5f || std::abs(scriptOrbitDist_) > 1e-5f) {
@@ -2425,9 +3085,10 @@ int App::Run(const harness::CliOptions& cli) {
 
             auto stepHelio = [&]() {
                 if (showHelpModal_ || cutsceneUi_.IsCutsceneOpen()) return;
-                // During live 3D Boss Entrance cinematic, run dramatic 0.25x slow-motion so the Dreadnought glides & lasers pulse!
+                // Freeze combat during 3D Boss Entrance flyover while keeping optical beams & slow-mo particles alive!
                 const float fdt = static_cast<float>(TimeStep::kFixedDt) * (inGameCine_.active ? 0.25f : 1.0f);
-                auto hOut = helioSim_.StepTick(fdt);
+                const int manualAimId = helioDraggingAim_ ? helioSim_.SelectedConstructId() : -1;
+                auto hOut = helioSim_.StepTick(fdt, manualAimId, inGameCine_.active);
                 helioRenderer_.SpawnParticles(hOut.particles);
                 if (helioSim_.Mode() == helioclast::HelioMode::Playing && !helioSim_.IsRelicDraftOpen()) {
                     helioRenderer_.StepParticles(inGameCine_.active ? (fdt * 1.8f) : fdt);
@@ -2466,14 +3127,16 @@ int App::Run(const harness::CliOptions& cli) {
                             story_.PushComm(story::Speaker::AEGIS, "A.E.G.I.S. // ECLIPSE SOVEREIGN",
                                 "Dreadnought online. Match its shifting shield color or watch the Solar Heart shatter.", 6.8f, true);
                         }
-                        if (!helioBossCinePlayedForWave_ && !helioSim_.IsSandbox()) {
+                        if (!helioBossCinePlayedForWave_ && !helioSim_.IsSandbox() && !helioSim_.IsBossShowcase() && !renderConfig_.inspectorOpen) {
                             helioBossCinePlayedForWave_ = true;
                             if (!story_.State().bossIntroSeen) {
                                 story_.State().bossIntroSeen = true;
                                 story_.State().Save();
+                                // First Eclipse Sovereign encounter: play Live 3D Cutscene 3 (+ Act II Decision), then chain 3D Boss Flyover!
+                                BeginStoryCutscene(3, 4, false);
+                            } else {
+                                StartHelioBossCinematic(boss->posXZ, false);
                             }
-                            // Play the live 3D Armored Eclipse Sovereign cinematic cleanly (no redundant 2D slide collision!)
-                            StartHelioBossCinematic(boss->posXZ, false);
                         }
                     } else {
                         helioBossCommSent_ = false;
@@ -2482,14 +3145,14 @@ int App::Run(const harness::CliOptions& cli) {
                         helioBossCommSent_ = false;
                         FlushProfileStats(true);
                         story_.PushComm(story::Speaker::LUX7, "LUX-7 // ACT II SOVEREIGN SHATTERED",
-                            "Eclipse hull neutralized! Act III is now open on Veridia (Sectors L06-L12) - or keep pushing to Wave 20!", 7.2f, false);
+                            "Eclipse hull neutralized! Act III is now open on Veridia (Sectors L06-L12) - press [Esc] to advance or keep pushing to Wave 20!", 7.8f, false);
                     }
                     if (hOut.victory) {
                         FlushProfileStats(true);
-                        if (!story_.State().epilogueSeen) {
+                        if (!story_.State().epilogueSeen && director_.NextUnclearedLevelIndex() >= 12) {
                             story_.State().epilogueSeen = true;
                             story_.State().Save();
-                            cutsceneUi_.StartCutscene(4);
+                            BeginStoryCutscene(4, 0, false);
                         }
                     }
                 }
@@ -2500,7 +3163,8 @@ int App::Run(const harness::CliOptions& cli) {
             } else {
                 timeStep_.BeginFrame(rawDt);
                 int maxT = 4;
-                while (timeStep_.ConsumeTick() && maxT-- > 0) stepHelio();
+                while (maxT-- > 0 && timeStep_.ConsumeTick()) stepHelio();
+                timeStep_.ClampAccumulator();
             }
 
             helioclast::HelioRenderOverlay overlay;
@@ -2561,52 +3225,40 @@ int App::Run(const harness::CliOptions& cli) {
                 : helioclast::PlacementStatus::Valid;
             helioclast::HelioHudActions hAct{};
             const bool helioVisorBlock = visorActive_ && renderConfig_.visorOpen < 0.85f;
-            if (!inGameCine_.active && !helioVisorBlock) {
+            const bool helioCanAdvanceAct3 = !helioSim_.IsSandbox() && !helioSim_.IsBossShowcase()
+                && (arcadeHub_.Profile().helioBossesDefeated >= 1 || helioSim_.BossesDefeated() >= 1 || helioSim_.BestWaveReached() >= 5)
+                && (director_.NextUnclearedLevelIndex() < 12);
+            bool helioCineSkip = false;
+            if (!cutsceneUi_.IsCutsceneOpen() && !inGameCine_.active && !helioVisorBlock) {
                 hAct = helioHud_.Draw(helioSim_, helioCamera_, renderConfig_, timeStep_, inspector_.Fonts(),
-                                      helioPlacementKind_, showAiOverlay_, ghostStatus, helioHoverXZ_, helioHoverValid_, showHelpModal_);
+                                      helioPlacementKind_, showAiOverlay_, ghostStatus, helioHoverXZ_, helioHoverValid_,
+                                      showHelpModal_, showGameHud_, helioCanAdvanceAct3);
             } else if (inGameCine_.active && !cutsceneUi_.IsCutsceneOpen() && (!visorActive_ || renderConfig_.visorOpen >= 0.90f)) {
                 float cineProg = std::clamp(inGameCine_.elapsed / std::max(inGameCine_.duration, 0.1f), 0.0f, 1.0f);
-                cutsceneUi_.DrawInGameCinematicOverlay(
+                helioCineSkip = cutsceneUi_.DrawInGameCinematicOverlay(
                     cineProg, inGameCine_.beatElapsed, inGameCine_.activeBeat,
                     static_cast<int>(inGameCine_.beats.size()), inGameCine_.speaker,
                     inGameCine_.speakerTag.c_str(), inGameCine_.subtitle.c_str(),
                     inGameCine_.isHostile, static_cast<float>(timeStep_.SimTime()), inspector_.Fonts(),
-                    audio_.IsVoicePlaying() || cli.headless);
+                    BuildCutsceneAudioState());
             }
-            if (renderConfig_.visorOpen < 0.995f) {
+            if (!cutsceneUi_.IsCutsceneOpen() && renderConfig_.visorOpen < 0.995f) {
                 cutsceneUi_.DrawVisorBootOverlay(renderConfig_.visorOpen, visorTheaterLabel_.c_str(),
                                                  static_cast<float>(timeStep_.SimTime()), inspector_.Fonts());
             }
             bool helioCommDismissed = false;
-            if (!renderConfig_.inspectorOpen && !cutsceneUi_.IsCutsceneOpen() && !inGameCine_.active && showGameHud_) {
+            if (!renderConfig_.inspectorOpen && !cutsceneUi_.IsCutsceneOpen() && !inGameCine_.active
+                && !helioVisorBlock && !showHelpModal_ && !helioHud_.IsAudioPopoverOpen()
+                && !helioSim_.IsRelicDraftOpen() && helioSim_.Mode() == helioclast::HelioMode::Playing && showGameHud_) {
                 float commTopY = (helioSim_.SelectedConstructId() >= 0) ? 430.0f : 122.0f;
                 cutsceneUi_.DrawHoloComms(story_.ActiveComm(), static_cast<float>(timeStep_.SimTime()),
-                                          inspector_.Fonts(), commTopY, helioCommDismissed);
+                                          inspector_.Fonts(), commTopY, helioCommDismissed, audio_.VoiceLevel());
             }
             if (helioCommDismissed) story_.DismissActiveComm();
-            story::CutsceneActions helioCutAct{};
-            if (cutsceneUi_.IsCutsceneOpen()) {
-                helioCutAct = cutsceneUi_.DrawCutscene(helioCdt, inspector_.Fonts(), story_.State());
-            }
-            {
-                auto pend = cutsceneUi_.ConsumePendingActions();
-                helioCutAct.finished |= pend.finished;
-                helioCutAct.skipped  |= pend.skipped;
-            }
             inspector_.EndFrame();
             profiler_.EndFrame();
-            if (helioCutAct.decisionAct == 1 && helioCutAct.decisionChoice > 0) {
-                story_.State().act1Choice = helioCutAct.decisionChoice;
-                if (!cli.headless) story_.State().Save();
-                if (helioCutAct.decisionChoice == 2) {
-                    helioSim_.ApplyStoryLoadout(120, 0.0f, 1.0f, 1.15f, 1.0f);
-                }
-            } else if (helioCutAct.decisionAct == 2 && helioCutAct.decisionChoice > 0) {
-                story_.State().act2Choice = helioCutAct.decisionChoice;
-                if (!cli.headless) story_.State().Save();
-                if (helioCutAct.decisionChoice == 2) {
-                    helioSim_.ApplyStoryLoadout(0, 25.0f, 1.0f, 1.0f, 0.82f);
-                }
+            if (helioCineSkip) {
+                EndInGameCinematic(true);
             }
 
             if (renderConfig_.inspectorOpen && uiAct.desiredViewportWidth >= 64 && uiAct.desiredViewportHeight >= 64) {
@@ -2618,6 +3270,19 @@ int App::Run(const harness::CliOptions& cli) {
             }
             if (uiAct.requestReturnToHub) {
                 hAct.returnToHub = true;
+            }
+            if (uiAct.requestHelioSwitchArena >= 0) {
+                hAct.switchArena = uiAct.requestHelioSwitchArena;
+            }
+            if (uiAct.requestHelioBossShowcase) {
+                FlushProfileStats(false);
+                ResetTransientSessionState();
+                helioRecordedBosses_ = 0;
+                helioSessionDirty_ = false;
+                helioRenderer_.ClearParticles();
+                helioSim_.SpawnShowcaseBossRig();
+                helioCamera_.SetLookTarget(glm::vec3(0.0f, 1.0f, 0.0f), 142.0f, 34.0f, 44.0f);
+                ApplyHelioclastStoryPerks(cli.headless);
             }
 
             if (hAct.selectPlacementKind == -2) helioPlacementKind_ = -1;
@@ -2646,6 +3311,7 @@ int App::Run(const harness::CliOptions& cli) {
             if (hAct.triggerSolarFlare) helioPendingFlare_ = true;
             if (hAct.triggerChromaticNova) helioPendingNova_ = true;
             if (hAct.triggerOrbitalStrike) helioPendingOrbital_ = true;
+            if (hAct.triggerOrbitalStrikeFromHud) helioPendingOrbitalFromHud_ = true;
             if (hAct.startNextWave) {
                 timeStep_.SetPaused(false);
                 if (helioSim_.StartNextWave()) audio_.TriggerLaserSnap();
@@ -2660,6 +3326,7 @@ int App::Run(const harness::CliOptions& cli) {
                 FlushProfileStats(false);
                 ResetTransientSessionState();
                 helioRecordedBosses_ = 0;
+                helioSessionDirty_ = !helioSim_.IsSandbox();
                 helioRenderer_.ClearParticles();
                 helioSim_.Initialize(hAct.switchArena, helioSim_.IsSandbox());
                 helioCamera_.SetLookTarget(glm::vec3(0.0f, 1.0f, 0.0f), 124.0f, 28.0f, 44.0f);
@@ -2670,23 +3337,39 @@ int App::Run(const harness::CliOptions& cli) {
             }
             if (hAct.toggleSimPause) timeStep_.TogglePaused();
             if (hAct.setTimeScale > 0.0f) { timeStep_.SetPaused(false); timeStep_.SetTimeScale(hAct.setTimeScale); }
-            if (hAct.togglePauseModal) helioSim_.TogglePause();
-            if (hAct.toggleHelpModal) showHelpModal_ = !showHelpModal_;
+            if (hAct.togglePauseModal) { ClearInteractiveDragState(); helioSim_.TogglePause(); }
+            if (hAct.toggleHelpModal) { showHelpModal_ = !showHelpModal_; if (showHelpModal_) ClearInteractiveDragState(); }
             if (hAct.continueEndless) {
                 helioSim_.ContinueEndless();
                 audio_.TriggerChime(true);
+            }
+            if (hAct.returnToAct3) {
+                FlushProfileStats(true);
+                helioRenderer_.ClearParticles();
+                const int nextSec = std::clamp(director_.NextUnclearedLevelIndex(), 5, 11);
+                char lid[16];
+                std::snprintf(lid, sizeof(lid), "L%02d", nextSec + 1);
+                LaunchPrimordiaSector(lid, cli.headless, false);
+                prevWallTime = glfwGetTime();
             }
             if (hAct.restartGame) {
                 FlushProfileStats(false);
                 ResetTransientSessionState();
                 helioRecordedBosses_ = 0;
                 helioRenderer_.ClearParticles();
-                if (helioSim_.IsAIArena()) {
+                if (helioSim_.IsBossShowcase()) {
+                    helioSessionDirty_ = false;
+                    helioSim_.SpawnShowcaseBossRig();
+                    helioCamera_.SetLookTarget(glm::vec3(0.0f, 1.0f, 0.0f), 142.0f, 34.0f, 44.0f);
+                } else if (helioSim_.IsAIArena()) {
+                    helioSessionDirty_ = !helioSim_.IsSandbox();
                     helioSim_.GenerateAIArena(helioSim_.AIArenaSeed(), helioSim_.IsSandbox());
+                    helioCamera_.SetLookTarget(glm::vec3(0.0f, 1.0f, 0.0f), 124.0f, 28.0f, 44.0f);
                 } else {
+                    helioSessionDirty_ = !helioSim_.IsSandbox();
                     helioSim_.Initialize(helioSim_.ArenaIndex(), helioSim_.IsSandbox());
+                    helioCamera_.SetLookTarget(glm::vec3(0.0f, 1.0f, 0.0f), 124.0f, 28.0f, 44.0f);
                 }
-                helioCamera_.SetLookTarget(glm::vec3(0.0f, 1.0f, 0.0f), 124.0f, 28.0f, 44.0f);
                 ApplyHelioclastStoryPerks(cli.headless);
             }
             if (hAct.openInspector) {
@@ -2833,10 +3516,12 @@ int App::Run(const harness::CliOptions& cli) {
             renderer_.Fluid().SetBrushCommand(brushUbo);
 
             if (!renderConfig_.closedBasinMode && !inGameCine_.active) {
+                const auto& fm = renderer_.Fluid().Metrics();
+                const bool metricsValid = renderer_.Fluid().HasValidReadback();
                 auto dirOut = director_.StepTick(
                     fixedDt, renderConfig_, renderer_.Heightfield(),
-                    renderer_.Fluid().LatestProbes(), renderer_.Fluid().Metrics().vegCells, true,
-                    renderer_.Fluid().Metrics().obsidianCells);
+                    renderer_.Fluid().LatestProbes(), fm.vegCells, true,
+                    fm.obsidianCells, metricsValid);
                 if (dirOut.triggerTsunami) {
                     renderer_.Fluid().TriggerTsunami(dirOut.tsunamiEdge, dirOut.tsunamiHeight, 145);
                 }
@@ -2854,15 +3539,39 @@ int App::Run(const harness::CliOptions& cli) {
                     }
                 }
                 if (!cli.headless) {
-                    if (dirOut.disasterTriggeredKind >= 0) {
-                        std::string body = (dirOut.disasterTriggeredKind == 0)
-                            ? "Directorate thermal lance cracked the caldera! Quench molten magma with Ocean Water or [1] Petrify."
-                            : ((dirOut.disasterTriggeredKind == 1)
-                                ? "Orbital gravity pulse triggered a breaking tsunami! Raise sand levees or cast [4] Cryo-Lock."
-                                : ((dirOut.disasterTriggeredKind == 2)
-                                    ? "Wildfire igniting near the outpost! Quench with [2] Rainstorm or Ocean Water."
-                                    : "Heavy atmospheric rainstorm sweeping across the archipelago."));
-                        story_.PushComm(story::Speaker::AEGIS, "A.E.G.I.S. // " + dirOut.disasterTriggeredLabel, body, 6.2f, true);
+                    // 6.0s pre-strike A.E.G.I.S. telegraph: clean voice + urgent Holo-Comm BEFORE impact (zero boom collision!)
+                    if (dirOut.disasterTelegraphKind >= 0 && !visorActive_ && !cutsceneUi_.IsCutsceneOpen() && !inGameCine_.active) {
+                        static constexpr const char* kEdges[4] = {"West", "East", "North", "South"};
+                        std::string body;
+                        std::string aegisWav;
+                        const std::string& lvlId = director_.ActiveLevel().id;
+                        if (dirOut.disasterTelegraphKind == 0) {
+                            body = "Seismic pressure critical - magma eruption in 6s! Ready Ocean Water or [1] Petrify.";
+                            if (!aegisFirstStrikeVoiced_ && lvlId == "L06") aegisWav = "vo_aegis_act2_lance.wav";
+                            else if (!aegisFirstStrikeVoiced_ && lvlId == "L12") aegisWav = "vo_aegis_act3_purge.wav";
+                            else aegisWav = "vo_aegis_eruption.wav";
+                        } else if (dirOut.disasterTelegraphKind == 1) {
+                            int eIdx = std::clamp(dirOut.disasterTelegraphEdge, 0, 3);
+                            body = std::string("Orbital gravity pulse detected - ") + kEdges[eIdx] + " mega-tsunami in 6s! Ready [4] Cryo-Lock.";
+                            aegisWav = (!aegisFirstStrikeVoiced_ && lvlId == "L12") ? "vo_aegis_act3_purge.wav" : "vo_aegis_tsunami.wav";
+                        } else if (dirOut.disasterTelegraphKind == 2) {
+                            body = "Orbital cinder flare locked - wildfire igniting in 6s! Ready [2] Rainstorm.";
+                            aegisWav = "vo_aegis_wildfire.wav";
+                        }
+                        if (!body.empty()) {
+                            story_.PushComm(story::Speaker::AEGIS, "A.E.G.I.S. // INCOMING: " + dirOut.disasterTelegraphLabel, body, 6.0f, true);
+                        }
+                        if (!aegisWav.empty() && aegisVoiceCooldown_ <= 0.0f) {
+                            audio_.QueueVoiceWav(aegisWav);
+                            aegisVoiceCooldown_ = 9.0f;
+                            aegisFirstStrikeVoiced_ = true;
+                        }
+                    } else if (dirOut.disasterTriggeredKind >= 0) {
+                        // On actual impact, avoid repeating an overlapping voice line — push concise alert if not already telegraphed
+                        if (dirOut.disasterTriggeredKind == 3) {
+                            story_.PushComm(story::Speaker::Pathfinder, "COLONY WEATHER // " + dirOut.disasterTriggeredLabel,
+                                "Heavy atmospheric rainstorm sweeping across the archipelago.", 5.0f, false);
+                        }
                     } else if (dirOut.totemJustAwakened) {
                         story_.PushComm(story::Speaker::Pathfinder, "PATHFINDER LEAD // TERRA-RELAY ONLINE",
                             "Relay synchronized! Colony shields holding steady - keep pushing, KAI-0!", 5.2f, false);
@@ -2870,7 +3579,7 @@ int App::Run(const harness::CliOptions& cli) {
                     if (dirOut.levelJustWon && director_.ActiveLevel().id == "L12" && !story_.State().epilogueSeen) {
                         story_.State().epilogueSeen = true;
                         story_.State().Save();
-                        cutsceneUi_.StartCutscene(4);
+                        BeginStoryCutscene(4, 0, false);
                     }
                 }
                 renderer_.UpdateAnimatedAgents(
@@ -2898,11 +3607,12 @@ int App::Run(const harness::CliOptions& cli) {
             int maxTicksThisFrame = 4;
             bool profiledSimThisFrame = false;
             bool tickedAny = false;
-            while (timeStep_.ConsumeTick() && maxTicksThisFrame-- > 0) {
+            while (maxTicksThisFrame-- > 0 && timeStep_.ConsumeTick()) {
                 stepOneTick(!profiledSimThisFrame);
                 profiledSimThisFrame = true;
                 tickedAny = true;
             }
+            timeStep_.ClampAccumulator();
             // Keep 3D cursor preview ring responsive while sim-paused!
             if (!tickedAny && timeStep_.IsPaused() && director_.Mode() == game::GameMode::Playing) {
                 rhi::BrushUBO previewUbo = breath_.StepTick(false, false, 0.0f);
@@ -2915,17 +3625,27 @@ int App::Run(const harness::CliOptions& cli) {
             }
         }
 
-        // Show 3D Spirit Orb + Ribbon + Vortex Funnel interactively in Play Mode, OR show KAI-0 heroically during KAI-0's 3D intro beat!
+        // Show 3D Spirit Orb + Ribbon + Vortex Funnel interactively in Play Mode, OR anchor KAI-0 heroically during KAI-0's 3D intro beat!
         bool isPlaying = (director_.Mode() == game::GameMode::Playing);
         bool kaiCineHero = inGameCine_.active && inGameCine_.kind == 1 && inGameCine_.speaker == story::Speaker::KAI0;
         bool showBreath = !renderConfig_.inspectorOpen && (!inGameCine_.active || kaiCineHero) && isPlaying && (!cli.headless || breath_.HasScriptedAction() || breath_.State().fill > 0.01f);
         breath_.UpdateRibbon(static_cast<float>(rawDt), static_cast<float>(timeStep_.SimTime()));
-        renderer_.SetBreathVisual(
-            showBreath,
-            breath_.State(),
-            breath_.OrbWorldPosition(static_cast<float>(timeStep_.SimTime())),
-            breath_.OrbWorldRadius(),
-            breath_.RibbonPoints());
+        if (kaiCineHero) {
+            game::BreathState heroBs{};
+            heroBs.carried = game::BreathMaterial::None;
+            heroBs.fill = 0.0f;
+            heroBs.radius = 0.0f;
+            std::array<glm::vec3, 16> emptyRib{};
+            glm::vec3 bobPos = inGameCine_.kaiHeroPos + glm::vec3(0.0f, std::sin(static_cast<float>(timeStep_.SimTime()) * 2.2f) * 1.1f, 0.0f);
+            renderer_.SetBreathVisual(true, heroBs, bobPos, 2.4f, emptyRib);
+        } else {
+            renderer_.SetBreathVisual(
+                showBreath,
+                breath_.State(),
+                breath_.OrbWorldPosition(static_cast<float>(timeStep_.SimTime())),
+                breath_.OrbWorldRadius(),
+                breath_.RibbonPoints());
+        }
 
         renderer_.RenderFrame(camera_, renderConfig_, timeStep_.SimTime(), shaders_, profiler_);
 
@@ -2994,54 +3714,36 @@ int App::Run(const harness::CliOptions& cli) {
             showAiOverlay_, lastIslandFitness_.overallScore, lastIslandFitness_.styleName};
         game::HudActions hudActions{};
         const bool visorBlockingHud = visorActive_ && renderConfig_.visorOpen < 0.85f;
-        if (!inGameCine_.active && !visorBlockingHud) {
+        bool primCineSkip = false;
+        if (!cutsceneUi_.IsCutsceneOpen() && !inGameCine_.active && !visorBlockingHud) {
             hudActions = hud_.Draw(
                 director_, breath_, renderer_, camera_, renderConfig_,
                 timeStep_, profiler_, inspector_.Fonts(), hudView);
             lastHoveredRadialWedge_ = hudActions.hoveredRadialWedge;
         } else if (inGameCine_.active && !cutsceneUi_.IsCutsceneOpen() && (!visorActive_ || renderConfig_.visorOpen >= 0.90f)) {
             float cineProg = std::clamp(inGameCine_.elapsed / std::max(inGameCine_.duration, 0.1f), 0.0f, 1.0f);
-            cutsceneUi_.DrawInGameCinematicOverlay(
+            primCineSkip = cutsceneUi_.DrawInGameCinematicOverlay(
                 cineProg, inGameCine_.beatElapsed, inGameCine_.activeBeat,
                 static_cast<int>(inGameCine_.beats.size()), inGameCine_.speaker,
                 inGameCine_.speakerTag.c_str(), inGameCine_.subtitle.c_str(),
                 inGameCine_.isHostile, static_cast<float>(timeStep_.SimTime()), inspector_.Fonts(),
-                audio_.IsVoicePlaying() || cli.headless);
+                BuildCutsceneAudioState());
         }
-        if (renderConfig_.visorOpen < 0.995f) {
+        if (!cutsceneUi_.IsCutsceneOpen() && renderConfig_.visorOpen < 0.995f) {
             cutsceneUi_.DrawVisorBootOverlay(renderConfig_.visorOpen, visorTheaterLabel_.c_str(),
                                              static_cast<float>(timeStep_.SimTime()), inspector_.Fonts());
         }
         bool primCommDismissed = false;
-        if (!renderConfig_.inspectorOpen && !cutsceneUi_.IsCutsceneOpen() && !inGameCine_.active && showGameHud_ && !zenPhotoMode_) {
+        if (!renderConfig_.inspectorOpen && !cutsceneUi_.IsCutsceneOpen() && !inGameCine_.active
+            && !visorBlockingHud && !showHelpModal_ && !showCampaignMap_ && !showQuickSettings_
+            && director_.Mode() == game::GameMode::Playing && showGameHud_ && !zenPhotoMode_) {
             cutsceneUi_.DrawHoloComms(story_.ActiveComm(), static_cast<float>(timeStep_.SimTime()),
-                                      inspector_.Fonts(), 186.0f, primCommDismissed);
+                                      inspector_.Fonts(), 186.0f, primCommDismissed, audio_.VoiceLevel());
         }
         if (primCommDismissed) story_.DismissActiveComm();
-        story::CutsceneActions primCutAct{};
-        if (cutsceneUi_.IsCutsceneOpen()) {
-            primCutAct = cutsceneUi_.DrawCutscene(primCdt, inspector_.Fonts(), story_.State());
-        }
-        {
-            auto pend = cutsceneUi_.ConsumePendingActions();
-            primCutAct.finished |= pend.finished;
-            primCutAct.skipped  |= pend.skipped;
-        }
         inspector_.EndFrame();
-        if (primCutAct.decisionAct == 1 && primCutAct.decisionChoice > 0) {
-            story_.State().act1Choice = primCutAct.decisionChoice;
-            if (!cli.headless) story_.State().Save();
-            if (primCutAct.decisionChoice == 1) {
-                director_.GrantBonusPowerCharge(2, 1);
-                director_.GrantBonusPowerCharge(3, 1);
-            }
-        } else if (primCutAct.decisionAct == 2 && primCutAct.decisionChoice > 0) {
-            story_.State().act2Choice = primCutAct.decisionChoice;
-            if (!cli.headless) story_.State().Save();
-            if (primCutAct.decisionChoice == 1) {
-                director_.GrantBonusPowerCharge(0, 1);
-                director_.GrantBonusPowerCharge(1, 1);
-            }
+        if (primCineSkip) {
+            EndInGameCinematic(true);
         }
 
         profiler_.EndFrame();
@@ -3057,32 +3759,20 @@ int App::Run(const harness::CliOptions& cli) {
             audio_.TriggerChime(true);
         }
         if (hudActions.requestStartLevel) {
-            ResetTransientSessionState();
-            LoadLevelAndRebuild(hudActions.levelId, false, 0);
-            ApplyPrimordiaStoryPerks(cli.headless);
-            director_.Tutorial().guidedActive = (!cli.headless && hudActions.levelId == "L01");
-            director_.Tutorial().guidedStep = 0;
-            FocusCameraOnLevelStart();
-            renderConfig_.sunAzimuthDeg = director_.ActiveLevel().sunAzimuthStart;
-            renderConfig_.sunElevationDeg = director_.ActiveLevel().sunElevationStart;
-            TriggerVisorAwakening(("SECTOR " + hudActions.levelId + " // " + director_.ActiveLevel().name).c_str(), cli.headless);
-            StartPrimordiaIntroCinematic(cli.headless);
-            if (!cli.headless && hudActions.levelId == "L06" && !story_.State().act2TwistSeen) {
-                story_.State().act2TwistSeen = true;
-                story_.State().Save();
-                cutsceneUi_.StartCutscene(1);
-            }
+            LaunchPrimordiaSector(hudActions.levelId, cli.headless, false);
             prevWallTime = glfwGetTime();
         }
         if (hudActions.requestStartSandbox) {
             ResetTransientSessionState();
             StartSandboxAndRebuild(hudActions.sandboxArchetype, currentSeed_);
+            ApplyPrimordiaStoryPerks(cli.headless);
             FocusCameraOnLevelStart();
             prevWallTime = glfwGetTime();
         }
         if (hudActions.requestSandboxRegen) {
             ResetTransientSessionState();
             StartSandboxAndRebuild(director_.ActiveLevel().archetype, hudActions.sandboxNewSeed);
+            ApplyPrimordiaStoryPerks(cli.headless);
             prevWallTime = glfwGetTime();
         }
         if (hudActions.requestToggleCampaignMap) {
@@ -3107,10 +3797,7 @@ int App::Run(const harness::CliOptions& cli) {
         }
         if (hudActions.requestSandboxMeteorCenter) {
             const auto& hf = renderer_.Heightfield();
-            if (director_.TriggerTotemPower(4, hf.stats.basinSpot.x, hf.stats.basinSpot.z, renderConfig_)) {
-                camera_.AddTrauma(0.75f);
-                audio_.TriggerImpactBoom();
-            }
+            director_.TriggerTotemPower(4, hf.stats.basinSpot.x, hf.stats.basinSpot.z, renderConfig_);
         }
         if (hudActions.requestSandboxWildfire) {
             const auto& v = renderer_.Heightfield().stats.villageSpot;
@@ -3119,38 +3806,30 @@ int App::Run(const harness::CliOptions& cli) {
         if (hudActions.requestSandboxReset) {
             ResetTransientSessionState();
             StartSandboxAndRebuild(director_.ActiveLevel().archetype, currentSeed_);
+            ApplyPrimordiaStoryPerks(cli.headless);
             prevWallTime = glfwGetTime();
         }
         if (hudActions.requestRestartLevel) {
             ResetTransientSessionState();
             if (director_.IsSandbox()) {
                 StartSandboxAndRebuild(director_.ActiveLevel().archetype, currentSeed_);
+                ApplyPrimordiaStoryPerks(cli.headless);
             } else {
                 LoadLevelAndRebuild(director_.ActiveLevel().id, false, 0);
                 ApplyPrimordiaStoryPerks(cli.headless);
                 director_.Tutorial().guidedActive = (!cli.headless && director_.ActiveLevel().id == "L01");
                 director_.Tutorial().guidedStep = 0;
+                renderConfig_.sunAzimuthDeg = director_.ActiveLevel().sunAzimuthStart;
+                renderConfig_.sunElevationDeg = director_.ActiveLevel().sunElevationStart;
             }
             FocusCameraOnLevelStart();
             prevWallTime = glfwGetTime();
         }
         if (hudActions.requestNextLevel) {
-            ResetTransientSessionState();
             const auto& all = director_.AllLevels();
-            size_t nextIdx = (director_.ActiveLevelIndex() + 1) % std::max<size_t>(all.size(), 1);
-            LoadLevelAndRebuild(all[nextIdx].id, false, 0);
-            ApplyPrimordiaStoryPerks(cli.headless);
-            director_.Tutorial().guidedActive = (!cli.headless && all[nextIdx].id == "L01");
-            director_.Tutorial().guidedStep = 0;
-            FocusCameraOnLevelStart();
-            renderConfig_.sunAzimuthDeg = director_.ActiveLevel().sunAzimuthStart;
-            renderConfig_.sunElevationDeg = director_.ActiveLevel().sunElevationStart;
-            TriggerVisorAwakening(("SECTOR " + all[nextIdx].id + " // " + director_.ActiveLevel().name).c_str(), cli.headless);
-            StartPrimordiaIntroCinematic(cli.headless);
-            if (!cli.headless && all[nextIdx].id == "L06" && !story_.State().act2TwistSeen) {
-                story_.State().act2TwistSeen = true;
-                story_.State().Save();
-                cutsceneUi_.StartCutscene(1);
+            if (!all.empty()) {
+                size_t nextIdx = (director_.ActiveLevelIndex() + 1) % all.size();
+                LaunchPrimordiaSector(all[nextIdx].id, cli.headless, false);
             }
             prevWallTime = glfwGetTime();
         }
@@ -3161,13 +3840,13 @@ int App::Run(const harness::CliOptions& cli) {
             if (!cli.headless) story_.State().Save();
             hangPreviewWasPrim_ = false;
             helioRecordedBosses_ = 0;
+            helioSessionDirty_ = true;
             helioRenderer_.ClearParticles();
             helioSim_.Initialize(0, false);
             helioCamera_.SetLookTarget(glm::vec3(0.0f, 1.0f, 0.0f), 124.0f, 28.0f, 44.0f);
-            ApplyHelioclastStoryPerks(cli.headless);
             activeExp_ = ActiveExperience::Helioclast;
-            cutsceneUi_.StartCutscene(1); // Plays Act II Betrayal Twist straight into HELIOCLAST Orbital Front!
-            TriggerVisorAwakening("ACT II // ORBITAL PRISM FOUNDRY", cli.headless);
+            // Play Act II Twist (Cutscene 1 + Act I Decision), then automatically chain Cutscene 2 -> HELIOCLAST Deploy!
+            BeginStoryCutscene(1, 2, false);
             audio_.TriggerChime(true);
             prevWallTime = glfwGetTime();
         }
@@ -3300,6 +3979,7 @@ int App::Run(const harness::CliOptions& cli) {
             renderConfig_.inspectorOpen = false;
             renderConfig_.sunAzimuthDeg = 46.0f;
             renderConfig_.sunElevationDeg = 27.0f;
+            camera_.SetLookTarget(glm::vec3(0.0f, 14.0f, 0.0f), 225.0f, 22.0f, 22.0f);
             helioCamera_.SetLookTarget(glm::vec3(0.0f, 1.0f, 0.0f), 124.0f, 28.0f, 44.0f);
             activeExp_ = ActiveExperience::Hub;
             arcadeHub_.SetHighlightedExperience(1);
@@ -3449,14 +4129,7 @@ int App::Run(const harness::CliOptions& cli) {
         story_.State().SyncFromConfig(renderConfig_);
         story_.State().Save();
     }
-    cutsceneUi_.Shutdown();
-    recorder_.StopRecording();
-    audio_.Shutdown();
-    inspector_.Shutdown();
-    helioRenderer_.Shutdown();
-    renderer_.Shutdown();
-    profiler_.Shutdown();
-    glContext_.Shutdown();
+    ShutdownAll();
 
     if (finalErrors.high > 0 || finalErrors.medium > 0 || finalNanCount > 0) {
         Logger::Instance().Error("Exiting with non-zero code due to GL errors or fluid simulation NaNs.");

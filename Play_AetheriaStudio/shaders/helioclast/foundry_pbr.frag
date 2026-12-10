@@ -48,8 +48,11 @@ vec2 ClosestPointOnSeg2DSq(vec2 p, vec2 a, vec2 b, out float outDistSq) {
 }
 
 void main() {
-    vec3 N = normalize(vWorldNormal);
-    vec3 V = normalize(uCameraPosNear.xyz - vWorldPos);
+    float nLen = length(vWorldNormal);
+    vec3 N = (nLen > 1e-5) ? (vWorldNormal / nLen) : vec3(0.0, 1.0, 0.0);
+    vec3 viewVec = uCameraPosNear.xyz - vWorldPos;
+    float vLen = length(viewVec);
+    vec3 V = (vLen > 1e-5) ? (viewVec / vLen) : vec3(0.0, 1.0, 0.0);
     float t = uViewportFarTime.w;
     uint mode = uEntityFlags.y; // 0=obsidian deck, 1=brass/construct, 2=enemy carapace, 3=crystal/glass, 4=lane conduit, 6=hologram, 7=no-build hazard
 
@@ -60,7 +63,7 @@ void main() {
 
     if (mode == 6u) {
         // Holographic placement preview with animated horizontal scanlines
-        float fresnel = pow(1.0 - max(dot(N, V), 0.0), 2.2);
+        float fresnel = pow(max(1.0 - max(dot(N, V), 0.0), 1e-6), 2.2);
         float scan = 0.55 + 0.45 * sin(vWorldPos.y * 16.0 - t * 9.0);
         vec3 holo = albedo * (0.65 + 1.35 * fresnel) * scan + emissive * 0.85;
         oHdrColor = vec4(holo, 0.58);
@@ -81,7 +84,7 @@ void main() {
         float edge = smoothstep(0.36, 0.49, abs(vUv.x - 0.5));
         float centerLine = smoothstep(0.08, 0.02, abs(vUv.x - 0.5));
         float dash = step(0.42, fract(vUv.y * 6.0 + t * 1.1));
-        float chev = pow(max(0.5 + 0.5 * sin(vUv.y * 18.0 + t * 5.0 + abs(vUv.x - 0.5) * 16.0), 1e-6), 4.0);
+        float chev = pow(max(0.5 + 0.5 * sin(vUv.y * 18.0 + t * 5.0 - abs(vUv.x - 0.5) * 16.0), 1e-6), 4.0);
         albedo = mix(vec3(0.24, 0.09, 0.10), vec3(0.36, 0.14, 0.12), edge);
         rough = 0.35;
         metal = 0.18;
@@ -164,21 +167,24 @@ void main() {
         vec3 weakCol = emissive;
         float ventStripe = smoothstep(0.055, 0.01, abs(fract(vWorldPos.y * 0.72 + 0.25) - 0.5)) * smoothstep(0.35, 0.85, 1.0 - abs(N.y));
         float hexTrace = smoothstep(0.06, 0.008, abs(sin(vWorldPos.x * 2.4 + vWorldPos.z * 1.6)) * abs(sin(vWorldPos.z * 2.4 - vWorldPos.y * 1.8)));
-        float shieldFres = pow(1.0 - max(dot(N, V), 0.0), 3.4);
+        float shieldFres = pow(max(1.0 - max(dot(N, V), 0.0), 1e-6), 3.4);
         float pulse = 0.78 + 0.22 * sin(t * 4.2);
         emissive = weakCol * (ventStripe * 1.25 + hexTrace * 0.42 * pulse + shieldFres * 0.68);
     }
 
     if (mode == 3u) {
         // Iridescent optical crystal / mirror glass with dispersion Fresnel & internal sparkle
-        float fresnel = pow(1.0 - max(dot(N, V), 0.0), 2.4);
+        float fresnel = pow(max(1.0 - max(dot(N, V), 0.0), 1e-6), 2.4);
         vec3 prismShift = 0.5 + 0.5 * cos(vec3(0.0, 2.1, 4.2) + fresnel * 4.5 + t * 1.4);
         emissive += prismShift * fresnel * 1.15;
         rough = 0.04;
     }
 
-    vec3 Lsun = normalize(uSunDirIntensity.xyz);
-    vec3 Hsun = normalize(Lsun + V);
+    float lsLen = length(uSunDirIntensity.xyz);
+    vec3 Lsun = (lsLen > 1e-5) ? (uSunDirIntensity.xyz / lsLen) : vec3(0.0, 1.0, 0.0);
+    vec3 hsVec = Lsun + V;
+    float hsLen = length(hsVec);
+    vec3 Hsun = (hsLen > 1e-5) ? (hsVec / hsLen) : N;
     float NdotL = max(dot(N, Lsun), 0.0);
     float NdotH = max(dot(N, Hsun), 0.0);
 
@@ -232,9 +238,11 @@ void main() {
         float att = 1.0 / (1.0 + 0.22 * d3Sq);
         float diff = max(dot(N, Lb), 0.10);
 
-        vec3 Hb = normalize(Lb + V);
+        vec3 hbVec = Lb + V;
+        float hbLen = length(hbVec);
+        vec3 Hb = (hbLen > 1e-5) ? (hbVec / hbLen) : N;
         float bNdotH = max(dot(N, Hb), 0.0);
-        float bSpec = pow(bNdotH, mix(140.0, 14.0, rough)) * (1.85 - rough);
+        float bSpec = pow(max(bNdotH, 1e-6), mix(140.0, 14.0, rough)) * (1.85 - rough);
 
         float pScale = clamp(cp.w * 0.075, 0.35, 2.8);
         beamLight += cp.rgb * pScale * att * (diff * albedo * 1.35 + bSpec * 1.15);

@@ -22,7 +22,8 @@ void main() {
     }
 
     float nearP = max(uCameraPosNear.w, 0.05);
-    float linC  = nearP / max(centerDepth, 1e-6);
+    float farP  = max(uViewportFarTime.z, nearP + 1.0);
+    float linC  = (farP * nearP) / max(nearP + centerDepth * (farP - nearP), 1e-6);
     float depthThresh = max(linC * 0.045, 0.35);
 
     float sum = 0.0;
@@ -32,7 +33,7 @@ void main() {
             vec2 suv = clamp(uv + vec2(float(x), float(y)) * texel, vec2(0.0), vec2(1.0));
             float sd = texture(uGDepth, suv).r;
             if (sd <= 1e-6) continue;
-            float linS = nearP / max(sd, 1e-6);
+            float linS = (farP * nearP) / max(nearP + sd * (farP - nearP), 1e-6);
             float spatialW = exp(-float(x * x + y * y) * 0.22);
             float depthW = exp(-abs(linS - linC) / depthThresh);
             float w = spatialW * depthW;

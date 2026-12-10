@@ -17,7 +17,7 @@ void main() {
     float pulse = 0.88 + 0.12 * sin(vUv.x * 26.0 - t * 14.0);
 
     vec3 col = vColorPower.rgb;
-    float p = clamp(vColorPower.a * 0.09, 0.7, 3.8);
+    float p = clamp(vColorPower.a * 0.09, 0.0, 3.8);
     vec3 hdr = col * (halo * 2.8 * p) + mix(col, vec3(1.0), 0.38) * (core * 4.2 * p);
     hdr *= pulse;
 

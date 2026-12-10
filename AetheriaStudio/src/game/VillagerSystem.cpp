@@ -23,6 +23,28 @@ float WrapAngleDiff(float target, float current) noexcept {
     return d;
 }
 
+bool IsLiveWalkableXZ(const uint32_t walkMaskBits[128], const glm::vec2& xz, float worldSize) noexcept {
+    if (worldSize <= 1.0f) return true;
+    auto rawBit = [&](int x, int y) -> bool {
+        if (x < 0 || x >= 64 || y < 0 || y >= 64) return false;
+        uint32_t bit = static_cast<uint32_t>(y * 64 + x);
+        return ((walkMaskBits[bit >> 5u] >> (bit & 31u)) & 1u) != 0u;
+    };
+    float u = (xz.x + worldSize * 0.5f) / worldSize;
+    float v = (xz.y + worldSize * 0.5f) / worldSize;
+    int gx = std::clamp(static_cast<int>(std::floor(u * 64.0f)), 0, 63);
+    int gy = std::clamp(static_cast<int>(std::floor(v * 64.0f)), 0, 63);
+    if (rawBit(gx, gy)) return true;
+    return (rawBit(gx - 1, gy) && rawBit(gx + 1, gy)) || (rawBit(gx, gy - 1) && rawBit(gx, gy + 1));
+}
+
+bool HasAnyWalkBits(const uint32_t walkMaskBits[128]) noexcept {
+    for (int i = 0; i < 128; ++i) {
+        if (walkMaskBits[i] != 0u) return true;
+    }
+    return false;
+}
+
 } // namespace
 
 void VillagerSystem::InitializeFromIsland(const sim::IslandHeightfield& hf) {
@@ -229,6 +251,7 @@ VillagerTickResult VillagerSystem::StepTick(
                 }
             }
             if (srcVil >= 0) {
+                tot.linkedVillageIdx = srcVil;
                 tot.hasBlockedGap = FindClosestBlockedGap64(
                     walkMaskBits,
                     glm::vec2(villages_[srcVil].center.x, villages_[srcVil].center.z),
@@ -250,6 +273,7 @@ VillagerTickResult VillagerSystem::StepTick(
     }
 
     // Track shamans already arrived at each Totem for ritual progress
+    const bool maskReady = HasAnyWalkBits(walkMaskBits);
     std::vector<int> shamansDancingAtTotem(totems_.size(), 0);
     result.villageRepairHp.assign(villages_.size(), 0.0f);
 
@@ -290,21 +314,27 @@ VillagerTickResult VillagerSystem::StepTick(
             }
 
             const glm::vec3 home = villages_.empty() ? glm::vec3(0.0f) : villages_[vi].center;
+            const float halfBound = hf.params.worldSize * 0.5f - 20.0f;
             if (a.aiAction == UtilityAction::FleeDanger) {
-                // Panic-flee toward highest dry walkable ground (never sprint into deep ocean or out of bounds!)
+                // Panic-flee strictly toward LIVE walkable safe ground (never sprint uphill into erupting lava or ocean!)
                 a.animState = 3;
-                float halfBound = hf.params.worldSize * 0.5f - 20.0f;
                 glm::vec2 bestDir(0.0f);
                 float bestScore = -1e6f;
+                glm::vec2 awayVec(a.pos.x - home.x, a.pos.z - home.z);
+                float awayLen = glm::length(awayVec);
+                glm::vec2 awayNorm = (awayLen > 1e-4f) ? (awayVec / awayLen) : glm::vec2(1.0f, 0.0f);
                 for (int k = 0; k < 8; ++k) {
                     float ang = static_cast<float>(k) * (6.2831853f / 8.0f);
                     glm::vec2 dir(std::cos(ang), std::sin(ang));
                     glm::vec2 cand = glm::vec2(a.pos.x, a.pos.z) + dir * 7.0f;
                     if (std::abs(cand.x) > halfBound || std::abs(cand.y) > halfBound) continue;
+                    bool walkOk = !maskReady || IsLiveWalkableXZ(walkMaskBits, cand, hf.params.worldSize);
+                    if (!walkOk) continue;
                     float ch = hf.SampleHeight(cand.x, cand.y);
                     if (ch <= hf.params.seaLevel + 0.6f) continue;
-                    float awayDot = glm::dot(dir, glm::normalize(glm::vec2(a.pos.x - home.x, a.pos.z - home.z) + glm::vec2(1e-3f)));
-                    float score = ch * 0.6f + awayDot * 3.0f;
+                    float awayDot = glm::dot(dir, awayNorm);
+                    // Prefer gentle elevated refuge without climbing straight up steep volcano cones
+                    float score = std::min(ch, 18.0f) * 0.35f + awayDot * 3.5f;
                     if (score > bestScore) {
                         bestScore = score;
                         bestDir = dir;
@@ -327,9 +357,18 @@ VillagerTickResult VillagerSystem::StepTick(
                     a.animState = (a.aiAction == UtilityAction::Celebrate) ? 2 : 1;
                     glm::vec2 dir = delta / dist;
                     float spd = (a.aiAction == UtilityAction::RepairVillage) ? 3.2f : 2.4f;
-                    a.pos.x += dir.x * spd * dt;
-                    a.pos.z += dir.y * spd * dt;
-                    a.yawRad += WrapAngleDiff(std::atan2(dir.x, dir.y), a.yawRad) * std::min(1.0f, dt * 7.0f);
+                    glm::vec2 nextXZ(
+                        std::clamp(a.pos.x + dir.x * spd * dt, -halfBound, halfBound),
+                        std::clamp(a.pos.z + dir.y * spd * dt, -halfBound, halfBound));
+                    if (!maskReady || IsLiveWalkableXZ(walkMaskBits, nextXZ, hf.params.worldSize)) {
+                        a.pos.x = nextXZ.x;
+                        a.pos.z = nextXZ.y;
+                        a.yawRad += WrapAngleDiff(std::atan2(dir.x, dir.y), a.yawRad) * std::min(1.0f, dt * 7.0f);
+                    } else {
+                        // Pick a fresh safe destination near home instead of walking into lava/ocean
+                        a.wanderTargetXZ = glm::vec2(home.x, home.z);
+                        a.waitTimer = 0.0f;
+                    }
                 } else {
                     a.animState = (a.aiAction == UtilityAction::Celebrate) ? 2 : 0;
                     a.waitTimer -= dt;
@@ -373,12 +412,17 @@ VillagerTickResult VillagerSystem::StepTick(
                     a.animState = 1;
                     a.yawRad = std::atan2(dir.x, dir.y);
                 } else {
-                    a.animState = 2; // Ritual chant & dance!
+                    const bool totemSafe = !maskReady || IsLiveWalkableXZ(walkMaskBits, totXZ, hf.params.worldSize);
+                    a.animState = totemSafe ? 2 : 3; // Pause ritual dance & panic if totem is engulfed in lava/surge!
                     glm::vec2 faceTot = totXZ - curXZ;
                     a.yawRad = std::atan2(faceTot.x, faceTot.y);
-                    ++shamansDancingAtTotem[ti];
+                    if (totemSafe) {
+                        ++shamansDancingAtTotem[ti];
+                    }
                 }
+                a.strandedTimer = 0.0f;
             } else if (tot.pathLinked && tot.bfsPathXZ.size() >= 2) {
+                a.strandedTimer = 0.0f;
                 a.aiAction = UtilityAction::TotemRitual;
                 a.aiScore = 0.88f;
                 // March along BFS waypoints toward Totem Shrine carrying blazing torches!
@@ -421,19 +465,30 @@ VillagerTickResult VillagerSystem::StepTick(
                 if (tot.linkedVillageIdx < static_cast<int>(villages_.size())) {
                     const glm::vec3 vh = villages_[tot.linkedVillageIdx].center;
                     glm::vec2 waitPt(vh.x + std::cos(ritualAng) * 3.8f, vh.z + std::sin(ritualAng) * 3.8f);
-                    // Never strand Pathfinders over deep ocean if a Cryo-Lock bridge thaws mid-crossing
-                    if (hf.SampleHeight(a.pos.x, a.pos.z) < hf.params.seaLevel - 0.5f) {
-                        a.pos.x = waitPt.x;
-                        a.pos.z = waitPt.y;
-                        a.pathCursor = 0.0f;
+                    // Test LIVE GPU walkMaskBits (supports player-built sand causeways!) with 1.5s grace before rescue-teleport!
+                    const bool standingSafe = !maskReady || IsLiveWalkableXZ(walkMaskBits, curXZ, hf.params.worldSize);
+                    if (!standingSafe) {
+                        a.strandedTimer += dt;
+                        a.animState = 3;
+                        if (a.strandedTimer >= 1.5f) {
+                            a.pos.x = waitPt.x;
+                            a.pos.z = waitPt.y;
+                            a.pathCursor = 0.0f;
+                            a.strandedTimer = 0.0f;
+                        }
                     } else {
+                        a.strandedTimer = 0.0f;
                         glm::vec2 toW = waitPt - curXZ;
-                        if (glm::length(toW) > 1.0f) {
-                            glm::vec2 dir = glm::normalize(toW);
-                            a.pos.x += dir.x * 3.5f * dt;
-                            a.pos.z += dir.y * 3.5f * dt;
-                            a.animState = 1;
-                            a.yawRad = std::atan2(dir.x, dir.y);
+                        float dW = glm::length(toW);
+                        if (dW > 1.0f) {
+                            glm::vec2 dir = toW / dW;
+                            glm::vec2 nextW = curXZ + dir * (3.5f * dt);
+                            if (!maskReady || IsLiveWalkableXZ(walkMaskBits, nextW, hf.params.worldSize)) {
+                                a.pos.x = nextW.x;
+                                a.pos.z = nextW.y;
+                                a.animState = 1;
+                                a.yawRad = std::atan2(dir.x, dir.y);
+                            }
                         }
                     }
                 }

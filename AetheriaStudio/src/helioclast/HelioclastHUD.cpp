@@ -135,9 +135,11 @@ HelioHudActions HelioclastHUD::Draw(
     PlacementStatus ghostStatus,
     glm::vec2 ghostPosXZ,
     bool ghostHovered,
-    bool showHelpModal) const {
+    bool showHelpModal,
+    bool showHud,
+    bool canAdvanceToAct3) const {
     HelioHudActions actions;
-    if (config.inspectorOpen) return actions;
+    if (!showHud || config.inspectorOpen) return actions;
 
     // Track Lumens delta flash
     if (lastLumens_ < 0) lastLumens_ = sim.Lumens();
@@ -155,7 +157,187 @@ HelioHudActions HelioclastHUD::Draw(
     ImGuiViewport* vp = ImGui::GetMainViewport();
     const float sw = vp->Size.x;
     const float sh = vp->Size.y;
-    const bool compact = (sw < 860.0f);
+    const float rawDt = static_cast<float>(timeStep.LastRawDt());
+
+    // Strict modal isolation: when Pause/Victory/Defeat, Help, or Relic Draft is open,
+    // render ONLY that modal cleanly (never draw active HUD, badges, or tooltips underneath).
+    if (sim.Mode() != HelioMode::Playing) {
+        showAudioPopover_ = false;
+        relicWasOpen_ = false;
+        relicRevealAge_ = 0.0f;
+
+        const bool showAct3Btn = canAdvanceToAct3 && !sim.IsSandbox()
+            && (sim.Mode() == HelioMode::Victory || sim.Mode() == HelioMode::Paused);
+        const float mW = 452.0f;
+        const float mH = showAct3Btn ? 294.0f : 250.0f;
+        ImVec2 mp0((sw - mW) * 0.5f, (sh - mH) * 0.5f);
+        ImVec2 mp1(mp0.x + mW, mp0.y + mH);
+        ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(sw, sh), ImGuiCond_Always);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        ImGui::SetNextWindowBgAlpha(0.0f);
+        if (ImGui::Begin("##HelioEndModal", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoNavInputs | ImGuiWindowFlags_NoNavFocus)) {
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(sw, sh), IM_COL32(4, 6, 12, 162));
+            ImU32 acc = (sim.Mode() == HelioMode::Victory) ? pal::Emerald
+                      : ((sim.Mode() == HelioMode::Defeat) ? pal::Crimson : pal::BronzeBright);
+            DrawPanel(dl, mp0, mp1, acc, 12.0f, 248);
+            const char* ttl = (sim.Mode() == HelioMode::Victory) ? "ECLIPSE SHATTERED!"
+                            : ((sim.Mode() == HelioMode::Defeat) ? "SOLAR HEART EXTINGUISHED" : "FOUNDRY PAUSED");
+            DrawFontCentered(dl, fonts.heading, ImVec2(sw * 0.5f, mp0.y + 42.0f), acc, ttl);
+            char st[96];
+            std::snprintf(st, sizeof(st), "Wave %d  |  Alchemy Combos: %d  |  Bosses: %d",
+                          sim.Wave(), sim.ThermalShocksTotal(), sim.BossesDefeated());
+            DrawFontCentered(dl, fonts.body, ImVec2(sw * 0.5f, mp0.y + 92.0f), pal::IvoryText, st);
+
+            float btnY = mp0.y + 134.0f;
+            if (showAct3Btn) {
+                if (DrawBtn("##HAct3", ImVec2(mp0.x + 56.0f, btnY), ImVec2(mW - 112.0f, 36.0f),
+                            "ADVANCE TO ACT III: VERIDIA (L06)", pal::SolarGold, true, fonts.body, dl)) {
+                    actions.returnToAct3 = true;
+                }
+                btnY += 44.0f;
+            }
+            if (sim.Mode() == HelioMode::Paused) {
+                if (DrawBtn("##HRes", ImVec2(mp0.x + 56.0f, btnY), ImVec2(mW - 112.0f, 36.0f),
+                            "Resume Foundry [Esc]", pal::Emerald, !showAct3Btn, fonts.body, dl)) {
+                    actions.togglePauseModal = true;
+                }
+            } else if (sim.Mode() == HelioMode::Victory) {
+                if (DrawBtn("##HEndless", ImVec2(mp0.x + 56.0f, btnY), ImVec2(mW - 112.0f, 36.0f),
+                            "Continue Endless Mode", pal::PlasmaViolet, !showAct3Btn, fonts.body, dl)) {
+                    actions.continueEndless = true;
+                }
+            }
+            float rowY = mp1.y - 54.0f;
+            float halfW = (mW - 124.0f) * 0.5f;
+            if (DrawBtn("##HRst", ImVec2(mp0.x + 56.0f, rowY), ImVec2(halfW, 36.0f), "Restart Arena", pal::BronzeBright, false, fonts.small, dl)) {
+                actions.restartGame = true;
+            }
+            if (DrawBtn("##HSwG", ImVec2(mp0.x + 68.0f + halfW, rowY), ImVec2(halfW, 36.0f), "Switch Game", pal::LagoonTeal, false, fonts.small, dl)) {
+                actions.returnToHub = true;
+            }
+        }
+        ImGui::End();
+        ImGui::PopStyleVar(2);
+        return actions;
+    }
+
+    if (showHelpModal) {
+        showAudioPopover_ = false;
+        const float hw = std::min(740.0f, sw - 48.0f);
+        const float hh = std::min(430.0f, sh - 60.0f);
+        ImVec2 hp0((sw - hw) * 0.5f, (sh - hh) * 0.5f);
+        ImVec2 hp1(hp0.x + hw, hp0.y + hh);
+        ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(sw, sh), ImGuiCond_Always);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        ImGui::SetNextWindowBgAlpha(0.0f);
+        if (ImGui::Begin("##HelioHelpModal", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoNavInputs | ImGuiWindowFlags_NoNavFocus)) {
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(sw, sh), IM_COL32(4, 6, 12, 162));
+            DrawPanel(dl, hp0, hp1, pal::LagoonTeal, 12.0f, 248);
+            DrawFontText(dl, fonts.heading, ImVec2(hp0.x + 22.0f, hp0.y + 16.0f), pal::SolarGold, "HELIOCLAST  -  OPTICAL FOUNDRY GUIDE");
+            if (DrawBtn("##HHelpClose", ImVec2(hp1.x - 110.0f, hp0.y + 14.0f), ImVec2(92.0f, 28.0f), "Close [H]", pal::BronzeFrame, false, fonts.small, dl)) {
+                actions.toggleHelpModal = true;
+            }
+            dl->AddLine(ImVec2(hp0.x + 22.0f, hp0.y + 52.0f), ImVec2(hp1.x - 22.0f, hp0.y + 52.0f), pal::BronzeDim, 1.2f);
+
+            ImGui::SetCursorScreenPos(ImVec2(hp0.x + 22.0f, hp0.y + 62.0f));
+            ImGui::BeginChild("##HelioHelpBody", ImVec2(hw - 44.0f, hh - 122.0f), false);
+            if (ImGui::BeginTable("##HelioHelpTbl", 2, ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchSame)) {
+                ImGui::TableNextColumn();
+                ImGui::TextColored(ImVec4(0.35f, 0.88f, 0.94f, 1.0f), "CONTROLS & CAMERA");
+                ImGui::BulletText("[1-6]            Select Construct to build");
+                ImGui::BulletText("Left-Click       Place / Select / Drag Tower");
+                ImGui::BulletText("Gold Orb / Q,E   Aim laser or rotate construct");
+                ImGui::BulletText("Right-Click      Cancel build / Orbit camera");
+                ImGui::BulletText("WASD / Scroll    Pan & Zoom observatory");
+                ImGui::BulletText("[Enter] / [Del]  Send Next Wave / Sell Tower");
+                ImGui::BulletText("[B] / [Tab]      AI Vision / 3D Dev Inspector");
+                ImGui::Spacing();
+                ImGui::TextColored(ImVec4(0.98f, 0.78f, 0.35f, 1.0f), "COMMANDER ABILITIES");
+                ImGui::BulletText("[Space] Solar Flare   2.4x laser power (6s)");
+                ImGui::BulletText("[F]     Chromatic Nova Arena-wide blast + slow");
+                ImGui::BulletText("[G]     Orbital Strike 240 dmg + Armor Melt");
+
+                ImGui::TableNextColumn();
+                ImGui::TextColored(ImVec4(0.85f, 0.45f, 1.0f, 1.0f), "CROSS-BEAM OPTICAL ALCHEMY");
+                ImGui::BulletText("RED + BLUE   Thermal-Shock (heavy burst + slow)");
+                ImGui::BulletText("RED + GREEN  Harmonic Melt (1.85x dmg taken)");
+                ImGui::BulletText("GREEN + BLUE Cryo Shatter (3.5s deep freeze)");
+                ImGui::Spacing();
+                ImGui::TextColored(ImVec4(0.35f, 0.94f, 0.58f, 1.0f), "ENEMY COLOR WEAKNESSES");
+                ImGui::BulletText("Basalt Hulk       Weak to RED IR beams");
+                ImGui::BulletText("Phase Wraith      Weak to BLUE UV beams");
+                ImGui::BulletText("Hydra Cluster     Hit with GREEN to stop heal");
+                ImGui::BulletText("Umbra Stalker     Cloaked - weak to WHITE");
+                ImGui::BulletText("Eclipse Sovereign Shield cycles R/G/B every 6s");
+                ImGui::EndTable();
+            }
+            ImGui::EndChild();
+
+            if (DrawBtn("##HHelpRet", ImVec2(sw * 0.5f - 120.0f, hp1.y - 48.0f), ImVec2(240.0f, 34.0f), "RETURN TO FOUNDRY [H]", pal::Emerald, true, fonts.body, dl)) {
+                actions.toggleHelpModal = true;
+            }
+        }
+        ImGui::End();
+        ImGui::PopStyleVar(2);
+        return actions;
+    }
+
+    if (sim.IsRelicDraftOpen()) {
+        showAudioPopover_ = false;
+        if (!relicWasOpen_) {
+            relicWasOpen_ = true;
+            relicRevealAge_ = 0.0f;
+        } else {
+            relicRevealAge_ += std::clamp(rawDt, 0.0f, 0.1f);
+        }
+        const bool canAcceptClick = (relicRevealAge_ >= 0.25f);
+        const float rw = std::min(660.0f, sw - 40.0f), rh = 250.0f;
+        ImVec2 rp0((sw - rw) * 0.5f, (sh - rh) * 0.5f);
+        ImVec2 rp1(rp0.x + rw, rp0.y + rh);
+        ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(sw, sh), ImGuiCond_Always);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        ImGui::SetNextWindowBgAlpha(0.0f);
+        if (ImGui::Begin("##RelicDraft", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoNavInputs | ImGuiWindowFlags_NoNavFocus)) {
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(sw, sh), IM_COL32(4, 6, 12, 160));
+            DrawPanel(dl, rp0, rp1, pal::SolarGold, 12.0f, 248);
+            DrawFontCentered(dl, fonts.heading, ImVec2(sw * 0.5f, rp0.y + 30.0f), pal::SolarGold, "CHOOSE AN OPTICAL SYNERGY RELIC");
+            const auto& choices = sim.DraftChoices();
+            float cardW = (rw - 64.0f) / 3.0f;
+            for (int c = 0; c < 3; ++c) {
+                ImVec2 c0(rp0.x + 20.0f + static_cast<float>(c) * (cardW + 12.0f), rp0.y + 58.0f);
+                ImVec2 c1(c0.x + cardW, rp1.y - 20.0f);
+                ImGui::SetCursorScreenPos(c0);
+                if (ImGui::InvisibleButton(("##RelCard" + std::to_string(c)).c_str(), ImVec2(cardW, c1.y - c0.y)) && canAcceptClick) {
+                    actions.pickRelicIdx = c;
+                }
+                bool hov = canAcceptClick && ImGui::IsItemHovered();
+                DrawPanel(dl, c0, c1, hov ? pal::Emerald : pal::LagoonTeal, 8.0f, hov ? 245 : 225);
+                DrawFontCentered(dl, fonts.body, ImVec2(c0.x + cardW * 0.5f, c0.y + 28.0f), pal::SolarGold, RelicName(choices[c]));
+                dl->AddText(fonts.small, 0.0f, ImVec2(c0.x + 14.0f, c0.y + 56.0f), pal::IvoryText,
+                            RelicDesc(choices[c]), nullptr, cardW - 28.0f);
+                DrawFontCentered(dl, fonts.small, ImVec2(c0.x + cardW * 0.5f, c1.y - 22.0f), hov ? pal::Emerald : pal::LagoonTeal,
+                                 canAcceptClick ? "CLICK TO EQUIP" : "SYNCING...");
+            }
+        }
+        ImGui::End();
+        ImGui::PopStyleVar(2);
+        return actions;
+    } else {
+        relicWasOpen_ = false;
+        relicRevealAge_ = 0.0f;
+    }
+
+    const bool compact = (sw < 920.0f);
+    const bool showWavePill = (sw >= 1160.0f);
     const glm::mat4 stdVP = camera.GetStandardProj() * camera.GetView();
 
     // 1. World-Space Callouts & [B] AI Vision Threat Heatmap + Dynamic A* Paths
@@ -300,80 +482,98 @@ HelioHudActions HelioclastHUD::Draw(
         | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse
         | ImGuiWindowFlags_NoNavInputs | ImGuiWindowFlags_NoNavFocus;
 
-    // 2. Top-Left Prominent Resource Medallions (LUMENS + HEART + WAVE) & Top-Right Controls
+    // 2. Top-Left Prominent Resource Medallions (LUMENS + HEART + WAVE) inside click-capturing window
     const float barY = 10.0f;
     const float pillH = 52.0f;
+    const float lumW = compact ? 186.0f : 220.0f;
+    const float hpW = compact ? 148.0f : 172.0f;
+    const float wvW = 148.0f;
+    const float leftClusterW = lumW + 8.0f + hpW + (showWavePill ? (8.0f + wvW) : 0.0f);
     {
-        // 2A. LUMENS (MONEY) MEDALLION
-        const float lumW = 228.0f;
-        ImVec2 lP0(14.0f, barY), lP1(14.0f + lumW, barY + pillH);
-        ImDrawList* bgDl = ImGui::GetBackgroundDrawList();
-        DrawPanel(bgDl, lP0, lP1, pal::SolarGold, 8.0f, 240);
+        ImGui::SetNextWindowPos(ImVec2(14.0f, barY), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(leftClusterW, pillH), ImGuiCond_Always);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        ImGui::SetNextWindowBgAlpha(0.0f);
+        if (ImGui::Begin("##HelioTopLeft", nullptr, wFlags)) {
+            ImDrawList* bgDl = ImGui::GetWindowDrawList();
+            // 2A. LUMENS (MONEY) MEDALLION
+            ImVec2 lP0(14.0f, barY), lP1(14.0f + lumW, barY + pillH);
+            DrawPanel(bgDl, lP0, lP1, pal::SolarGold, 8.0f, 240);
 
-        // Sparkling Golden Prism Coin icon
-        ImVec2 coinC(lP0.x + 26.0f, lP0.y + pillH * 0.5f);
-        bgDl->AddCircleFilled(coinC, 16.0f, IM_COL32(255, 196, 54, 42));
-        bgDl->AddQuadFilled(ImVec2(coinC.x, coinC.y - 14.0f), ImVec2(coinC.x + 11.0f, coinC.y),
-                            ImVec2(coinC.x, coinC.y + 14.0f), ImVec2(coinC.x - 11.0f, coinC.y), pal::SolarGold);
-        bgDl->AddQuad(ImVec2(coinC.x, coinC.y - 14.0f), ImVec2(coinC.x + 11.0f, coinC.y),
-                      ImVec2(coinC.x, coinC.y + 14.0f), ImVec2(coinC.x - 11.0f, coinC.y), IM_COL32(255, 245, 200, 235), 1.4f);
+            // Sparkling Golden Prism Coin icon
+            ImVec2 coinC(lP0.x + 24.0f, lP0.y + pillH * 0.5f);
+            bgDl->AddCircleFilled(coinC, 15.0f, IM_COL32(255, 196, 54, 42));
+            bgDl->AddQuadFilled(ImVec2(coinC.x, coinC.y - 13.0f), ImVec2(coinC.x + 10.0f, coinC.y),
+                                ImVec2(coinC.x, coinC.y + 13.0f), ImVec2(coinC.x - 10.0f, coinC.y), pal::SolarGold);
+            bgDl->AddQuad(ImVec2(coinC.x, coinC.y - 13.0f), ImVec2(coinC.x + 10.0f, coinC.y),
+                          ImVec2(coinC.x, coinC.y + 13.0f), ImVec2(coinC.x - 10.0f, coinC.y), IM_COL32(255, 245, 200, 235), 1.4f);
 
-        char lBuf[32], rBuf[32];
-        if (sim.IsSandbox()) {
-            std::snprintf(lBuf, sizeof(lBuf), "INF");
-            std::snprintf(rBuf, sizeof(rBuf), "SANDBOX");
-        } else {
-            std::snprintf(lBuf, sizeof(lBuf), "%d", sim.Lumens());
-            if (sim.WaveActive()) std::snprintf(rBuf, sizeof(rBuf), "+%.0f/s", sim.LumensPerSec());
-            else std::snprintf(rBuf, sizeof(rBuf), "ON WAVE");
-        }
-        DrawFontText(bgDl, fonts.heading, ImVec2(lP0.x + 48.0f, lP0.y + 5.0f), pal::SolarGold, lBuf);
-        DrawFontText(bgDl, fonts.small, ImVec2(lP0.x + 48.0f, lP0.y + 33.0f), pal::BronzeBright, "LUMENS");
-        DrawFontText(bgDl, fonts.small, ImVec2(lP1.x - 66.0f, lP0.y + 33.0f),
-                     sim.WaveActive() ? pal::Emerald : pal::MutedStone, rBuf);
-        if (lumenDeltaTimer_ > 0.05f && lumenDelta_ != 0) {
-            char dBuf[24];
-            std::snprintf(dBuf, sizeof(dBuf), "%+d", lumenDelta_);
-            DrawFontText(bgDl, fonts.small, ImVec2(lP1.x - 56.0f, lP0.y + 9.0f),
-                         lumenDelta_ > 0 ? pal::Emerald : pal::Crimson, dBuf);
-        }
-
-        // 2B. SOLAR HEART HP PILL
-        const float hpW = 178.0f;
-        ImVec2 hP0(lP1.x + 8.0f, barY), hP1(lP1.x + 8.0f + hpW, barY + pillH);
-        float hpFrac = std::clamp(sim.HeartHp() / std::max(sim.HeartMaxHp(), 1.0f), 0.0f, 1.0f);
-        ImU32 hpCol = (hpFrac > 0.50f) ? pal::Emerald : ((hpFrac > 0.25f) ? pal::SolarGold : pal::Crimson);
-        DrawPanel(bgDl, hP0, hP1, hpCol, 8.0f, 238);
-        char hpTxt[32];
-        std::snprintf(hpTxt, sizeof(hpTxt), "HEART  %.0f%%", hpFrac * 100.0f);
-        DrawFontText(bgDl, fonts.small, ImVec2(hP0.x + 12.0f, hP0.y + 8.0f), hpCol, hpTxt);
-        bgDl->AddRectFilled(ImVec2(hP0.x + 12.0f, hP0.y + 28.0f), ImVec2(hP1.x - 12.0f, hP0.y + 40.0f), IM_COL32(18, 20, 28, 235), 4.0f);
-        bgDl->AddRectFilled(ImVec2(hP0.x + 12.0f, hP0.y + 28.0f), ImVec2(hP0.x + 12.0f + (hpW - 24.0f) * hpFrac, hP0.y + 40.0f), hpCol, 4.0f);
-
-        // 2C. WAVE STATUS PILL
-        if (!compact) {
-            const float wvW = 152.0f;
-            ImVec2 wP0(hP1.x + 8.0f, barY), wP1(hP1.x + 8.0f + wvW, barY + pillH);
-            DrawPanel(bgDl, wP0, wP1, pal::LagoonTeal, 8.0f, 236);
-            char wTxt[32], remTxt[32];
+            char lBuf[32], rBuf[32];
             if (sim.IsSandbox()) {
-                std::snprintf(wTxt, sizeof(wTxt), "SANDBOX");
-                std::snprintf(remTxt, sizeof(remTxt), "%d FOES", sim.EnemiesRemainingInWave());
+                std::snprintf(lBuf, sizeof(lBuf), "INF");
+                std::snprintf(rBuf, sizeof(rBuf), "SANDBOX");
             } else {
-                if (sim.IsEndless()) std::snprintf(wTxt, sizeof(wTxt), "ENDLESS W%d", sim.Wave());
-                else std::snprintf(wTxt, sizeof(wTxt), "WAVE %d / %d", sim.Wave(), HelioclastSim::kMaxCampaignWaves);
-                if (sim.WaveActive()) std::snprintf(remTxt, sizeof(remTxt), "%d LEFT", sim.EnemiesRemainingInWave());
-                else if (sim.AutoStartWaves()) std::snprintf(remTxt, sizeof(remTxt), "IN %.0fs", std::ceil(std::max(0.0f, sim.WaveCountdown())));
-                else std::snprintf(remTxt, sizeof(remTxt), "AUTO OFF");
+                std::snprintf(lBuf, sizeof(lBuf), "%d", sim.Lumens());
+                if (sim.WaveActive()) std::snprintf(rBuf, sizeof(rBuf), "+%.0f/s", sim.LumensPerSec());
+                else std::snprintf(rBuf, sizeof(rBuf), "ON WAVE");
             }
-            DrawFontText(bgDl, fonts.small, ImVec2(wP0.x + 12.0f, wP0.y + 8.0f), pal::IvoryText, wTxt);
-            DrawFontText(bgDl, fonts.small, ImVec2(wP0.x + 12.0f, wP0.y + 28.0f),
-                         sim.WaveActive() ? pal::SolarGold : pal::Emerald, remTxt);
+            DrawFontText(bgDl, fonts.heading, ImVec2(lP0.x + 44.0f, lP0.y + 5.0f), pal::SolarGold, lBuf);
+            DrawFontText(bgDl, fonts.small, ImVec2(lP0.x + 44.0f, lP0.y + 33.0f), pal::BronzeBright, "LUMENS");
+            if (!compact) {
+                DrawFontText(bgDl, fonts.small, ImVec2(lP1.x - 64.0f, lP0.y + 33.0f),
+                             sim.WaveActive() ? pal::Emerald : pal::MutedStone, rBuf);
+            }
+            if (lumenDeltaTimer_ > 0.05f && lumenDelta_ != 0) {
+                char dBuf[24];
+                std::snprintf(dBuf, sizeof(dBuf), "%+d", lumenDelta_);
+                DrawFontText(bgDl, fonts.small, ImVec2(lP1.x - 54.0f, lP0.y + 9.0f),
+                             lumenDelta_ > 0 ? pal::Emerald : pal::Crimson, dBuf);
+            }
+
+            // 2B. SOLAR HEART HP PILL
+            ImVec2 hP0(lP1.x + 8.0f, barY), hP1(lP1.x + 8.0f + hpW, barY + pillH);
+            float hpFrac = std::clamp(sim.HeartHp() / std::max(sim.HeartMaxHp(), 1.0f), 0.0f, 1.0f);
+            ImU32 hpCol = (hpFrac > 0.50f) ? pal::Emerald : ((hpFrac > 0.25f) ? pal::SolarGold : pal::Crimson);
+            DrawPanel(bgDl, hP0, hP1, hpCol, 8.0f, 238);
+            char hpTxt[32];
+            if (!showWavePill && !sim.IsSandbox()) {
+                std::snprintf(hpTxt, sizeof(hpTxt), "HEART %.0f%%  W%d", hpFrac * 100.0f, sim.Wave());
+            } else {
+                std::snprintf(hpTxt, sizeof(hpTxt), "HEART  %.0f%%", hpFrac * 100.0f);
+            }
+            DrawFontText(bgDl, fonts.small, ImVec2(hP0.x + 12.0f, hP0.y + 8.0f), hpCol, hpTxt);
+            bgDl->AddRectFilled(ImVec2(hP0.x + 12.0f, hP0.y + 28.0f), ImVec2(hP1.x - 12.0f, hP0.y + 40.0f), IM_COL32(18, 20, 28, 235), 4.0f);
+            bgDl->AddRectFilled(ImVec2(hP0.x + 12.0f, hP0.y + 28.0f), ImVec2(hP0.x + 12.0f + (hpW - 24.0f) * hpFrac, hP0.y + 40.0f), hpCol, 4.0f);
+
+            // 2C. WAVE STATUS PILL
+            if (showWavePill) {
+                ImVec2 wP0(hP1.x + 8.0f, barY), wP1(hP1.x + 8.0f + wvW, barY + pillH);
+                DrawPanel(bgDl, wP0, wP1, pal::LagoonTeal, 8.0f, 236);
+                char wTxt[32], remTxt[32];
+                if (sim.IsSandbox()) {
+                    std::snprintf(wTxt, sizeof(wTxt), "SANDBOX");
+                    std::snprintf(remTxt, sizeof(remTxt), "%d FOES", sim.EnemiesRemainingInWave());
+                } else {
+                    if (sim.IsEndless()) std::snprintf(wTxt, sizeof(wTxt), "ENDLESS W%d", sim.Wave());
+                    else std::snprintf(wTxt, sizeof(wTxt), "WAVE %d / %d", sim.Wave(), HelioclastSim::kMaxCampaignWaves);
+                    if (sim.WaveActive()) std::snprintf(remTxt, sizeof(remTxt), "%d LEFT", sim.EnemiesRemainingInWave());
+                    else if (sim.AutoStartWaves()) std::snprintf(remTxt, sizeof(remTxt), "IN %.0fs", std::ceil(std::max(0.0f, sim.WaveCountdown())));
+                    else std::snprintf(remTxt, sizeof(remTxt), "AUTO OFF");
+                }
+                DrawFontText(bgDl, fonts.small, ImVec2(wP0.x + 12.0f, wP0.y + 8.0f), pal::IvoryText, wTxt);
+                DrawFontText(bgDl, fonts.small, ImVec2(wP0.x + 12.0f, wP0.y + 28.0f),
+                             sim.WaveActive() ? pal::SolarGold : pal::Emerald, remTxt);
+            }
         }
+        ImGui::End();
+        ImGui::PopStyleVar(2);
     }
 
-    // 2D. Top-Right Compact Utility Bar (includes [H] Help button + responsive packing!)
-    const float topW = compact ? std::min(sw - 24.0f, 548.0f) : std::min(660.0f, std::max(548.0f, sw - 602.0f));
+    // 2D. Top-Right Compact Utility Bar (guaranteed non-overlapping with Top-Left Medallions!)
+    const bool allowAiGenBtn = sim.IsSandbox() || (sim.WaitingForFirstWave() && !sim.WaveActive());
+    const float maxAvailRight = std::max(460.0f, sw - (14.0f + leftClusterW + 12.0f) - 14.0f);
+    const float topW = std::min(660.0f, maxAvailRight);
     const float topH = 44.0f;
     ImVec2 tP0(sw - topW - 14.0f, barY);
     ImVec2 tP1(tP0.x + topW, tP0.y + topH);
@@ -386,7 +586,7 @@ HelioHudActions HelioclastHUD::Draw(
         ImDrawList* dl = ImGui::GetWindowDrawList();
         DrawPanel(dl, tP0, tP1, pal::BronzeFrame, 8.0f, 236);
 
-        const bool showSun = (topW >= 652.0f);
+        const bool showSun = (topW >= 648.0f);
         if (showSun) {
             ImGui::SetCursorScreenPos(ImVec2(tP0.x + 8.0f, tP0.y + 11.0f));
             ImGui::SetNextItemWidth(92.0f);
@@ -427,30 +627,32 @@ HelioHudActions HelioclastHUD::Draw(
         if (DrawBtn("##HAIVis", ImVec2(rx, tP0.y + 8.0f), ImVec2(72.0f, 28.0f), "[B] AI", pal::LagoonTeal, showAiOverlay, fonts.small, dl)) {
             actions.toggleAiOverlay = true;
         }
-        rx -= 76.0f;
-        if (DrawBtn("##HAIGen", ImVec2(rx, tP0.y + 8.0f), ImVec2(72.0f, 28.0f), "AI Arena", pal::PlasmaViolet, false, fonts.small, dl)) {
-            actions.generateAiArena = true;
+        if (rx - 76.0f >= tP0.x + 8.0f) {
+            rx -= 76.0f;
+            if (DrawBtn("##HAIGen", ImVec2(rx, tP0.y + 8.0f), ImVec2(72.0f, 28.0f), "AI Arena", pal::PlasmaViolet, false, fonts.small, dl, !allowAiGenBtn)) {
+                actions.generateAiArena = true;
+            }
+            if (!allowAiGenBtn && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip("AI Arena generation resets the arena (available in Sandbox or before Wave 1).");
+            }
         }
-        rx -= 50.0f;
-        if (DrawBtn("##HPOV", ImVec2(rx, tP0.y + 8.0f), ImVec2(46.0f, 28.0f), "POV", pal::LagoonTeal, config.scoutPovActive, fonts.small, dl)) {
-            actions.toggleScoutPov = true;
+        if (rx - 50.0f >= tP0.x + 8.0f) {
+            rx -= 50.0f;
+            if (DrawBtn("##HPOV", ImVec2(rx, tP0.y + 8.0f), ImVec2(46.0f, 28.0f), "POV", pal::LagoonTeal, config.scoutPovActive, fonts.small, dl)) {
+                actions.toggleScoutPov = true;
+            }
         }
     }
     ImGui::End();
     ImGui::PopStyleVar(2);
 
-    // Subtle Simulation Paused banner stacked cleanly below Placement Mode Banner
-    if (timeStep.IsPaused() && sim.Mode() == HelioMode::Playing) {
-        ImDrawList* bg = ImGui::GetBackgroundDrawList();
-        const float pw = 290.0f;
-        const float py = (activePlacementKind >= 0) ? 150.0f : 118.0f;
-        ImVec2 pp0(sw * 0.5f - pw * 0.5f, py);
-        ImVec2 pp1(pp0.x + pw, pp0.y + 26.0f);
-        DrawPanel(bg, pp0, pp1, pal::SolarGold, 6.0f, 232);
-        DrawFontCentered(bg, fonts.small, ImVec2(sw * 0.5f, pp0.y + 13.0f), pal::SolarGold, "SIMULATION PAUSED  -  Click [>] to Resume");
-    }
+    // Unified vertical stacking anchor below Top Bar / Boss Bar / Prep Banner so banners NEVER overlap!
+    const bool hasBossBanner = (sim.ActiveBoss() != nullptr);
+    const bool hasPrepBanner = (!hasBossBanner && !sim.WaveActive() && !sim.IsSandbox());
+    float centerStackY = hasBossBanner ? (sim.ComboCount() >= 2 ? 128.0f : 114.0f)
+                       : (hasPrepBanner ? 118.0f : (sim.ComboCount() >= 2 ? 92.0f : 68.0f));
 
-    // 2E. Active Placement Mode Banner (kept clear of side drawers!)
+    // 2E. Active Placement Mode Banner (kept clear of side drawers & Boss/Prep banners!)
     if (activePlacementKind >= 0) {
         auto k = static_cast<ConstructKind>(activePlacementKind);
         int cost = HelioclastSim::ConstructCost(k);
@@ -458,10 +660,21 @@ HelioHudActions HelioclastHUD::Draw(
         std::snprintf(pMsg, sizeof(pMsg), "PLACING: %s (%dL)  |  Click open deck  |  Q/E: Rotate  |  RMB: Cancel",
                       ConstructName(k), cost);
         const float pw = std::clamp(sw - 60.0f, 340.0f, 620.0f);
-        ImVec2 pp0(sw * 0.5f - pw * 0.5f, 114.0f), pp1(pp0.x + pw, pp0.y + 30.0f);
+        ImVec2 pp0(sw * 0.5f - pw * 0.5f, centerStackY), pp1(pp0.x + pw, pp0.y + 30.0f);
         ImDrawList* dl = ImGui::GetBackgroundDrawList();
         DrawPanel(dl, pp0, pp1, pal::SolarGold, 6.0f, 236);
         DrawFontCentered(dl, fonts.small, ImVec2(sw * 0.5f, pp0.y + 15.0f), pal::SolarGold, pMsg);
+        centerStackY += 36.0f;
+    }
+
+    // Subtle Simulation Paused banner stacked cleanly below Placement Mode Banner
+    if (timeStep.IsPaused()) {
+        ImDrawList* bg = ImGui::GetBackgroundDrawList();
+        const float pw = 290.0f;
+        ImVec2 pp0(sw * 0.5f - pw * 0.5f, centerStackY);
+        ImVec2 pp1(pp0.x + pw, pp0.y + 26.0f);
+        DrawPanel(bg, pp0, pp1, pal::SolarGold, 6.0f, 232);
+        DrawFontCentered(bg, fonts.small, ImVec2(sw * 0.5f, pp0.y + 13.0f), pal::SolarGold, "SIMULATION PAUSED  -  Click [>] to Resume");
     }
 
     // Optional Audio & Music Popover (anchored cleanly LEFT of Construct Drawer + 0-100% sliders!)
@@ -515,32 +728,42 @@ HelioHudActions HelioclastHUD::Draw(
         ImGui::PopStyleVar(2);
     }
 
-    // 3. Boss Bar (with 66%/33% disruption skull notches!) OR Prep Phase Banner (hidden during Relic Draft)
+    // 3. Boss Bar (with 66%/33% disruption skull notches!) OR Prep Phase Banner
     if (const auto* boss = sim.ActiveBoss()) {
         const float bW = std::min(540.0f, sw - 40.0f);
+        const float bH = (sim.ComboCount() >= 2) ? 62.0f : 46.0f;
         ImVec2 bP0(sw * 0.5f - bW * 0.5f, 62.0f);
         ImVec2 bP1(bP0.x + bW, bP0.y + 46.0f);
-        ImDrawList* dl = ImGui::GetBackgroundDrawList();
-        ImU32 wCol = (boss->bossWeakness == SpecRed) ? pal::Crimson : ((boss->bossWeakness == SpecGreen) ? pal::Emerald : pal::LagoonTeal);
-        DrawPanel(dl, bP0, bP1, wCol, 6.0f, 236);
-        char bTxt[96];
-        std::snprintf(bTxt, sizeof(bTxt), "ECLIPSE SOVEREIGN   |   WEAK TO: %s", SpectrumName(boss->bossWeakness));
-        DrawFontCentered(dl, fonts.small, ImVec2(sw * 0.5f, bP0.y + 13.0f), wCol, bTxt);
-        float frac = std::clamp(boss->hp / std::max(boss->maxHp, 1.0f), 0.0f, 1.0f);
-        float barX0 = bP0.x + 18.0f, barW = bW - 36.0f;
-        dl->AddRectFilled(ImVec2(barX0, bP0.y + 27.0f), ImVec2(barX0 + barW, bP0.y + 36.0f), IM_COL32(20, 22, 30, 230), 3.0f);
-        dl->AddRectFilled(ImVec2(barX0, bP0.y + 27.0f), ImVec2(barX0 + barW * frac, bP0.y + 36.0f), wCol, 3.0f);
-        // 33% and 66% Mirror-Disruption phase notches
-        for (float notch : {0.33f, 0.66f}) {
-            float nx = barX0 + barW * notch;
-            dl->AddLine(ImVec2(nx, bP0.y + 25.0f), ImVec2(nx, bP0.y + 38.0f), pal::SolarGold, 2.0f);
+        ImGui::SetNextWindowPos(bP0, ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(bW, bH), ImGuiCond_Always);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        ImGui::SetNextWindowBgAlpha(0.0f);
+        if (ImGui::Begin("##HelioBossBar", nullptr, wFlags)) {
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            ImU32 wCol = (boss->bossWeakness == SpecRed) ? pal::Crimson : ((boss->bossWeakness == SpecGreen) ? pal::Emerald : pal::LagoonTeal);
+            DrawPanel(dl, bP0, bP1, wCol, 6.0f, 236);
+            char bTxt[96];
+            std::snprintf(bTxt, sizeof(bTxt), "ECLIPSE SOVEREIGN   |   WEAK TO: %s", SpectrumName(boss->bossWeakness));
+            DrawFontCentered(dl, fonts.small, ImVec2(sw * 0.5f, bP0.y + 13.0f), wCol, bTxt);
+            float frac = std::clamp(boss->hp / std::max(boss->maxHp, 1.0f), 0.0f, 1.0f);
+            float barX0 = bP0.x + 18.0f, barW = bW - 36.0f;
+            dl->AddRectFilled(ImVec2(barX0, bP0.y + 27.0f), ImVec2(barX0 + barW, bP0.y + 36.0f), IM_COL32(20, 22, 30, 230), 3.0f);
+            dl->AddRectFilled(ImVec2(barX0, bP0.y + 27.0f), ImVec2(barX0 + barW * frac, bP0.y + 36.0f), wCol, 3.0f);
+            // 33% and 66% Mirror-Disruption phase notches
+            for (float notch : {0.33f, 0.66f}) {
+                float nx = barX0 + barW * notch;
+                dl->AddLine(ImVec2(nx, bP0.y + 25.0f), ImVec2(nx, bP0.y + 38.0f), pal::SolarGold, 2.0f);
+            }
+            if (sim.ComboCount() >= 2) {
+                char cBuf[64];
+                std::snprintf(cBuf, sizeof(cBuf), "ALCHEMY COMBO x%d! (+15L every 3 reactions)", sim.ComboCount());
+                DrawFontCentered(dl, fonts.small, ImVec2(sw * 0.5f, bP1.y + 10.0f), pal::PlasmaViolet, cBuf);
+            }
         }
-        if (sim.ComboCount() >= 2) {
-            char cBuf[64];
-            std::snprintf(cBuf, sizeof(cBuf), "ALCHEMY COMBO x%d! (+15L every 3 reactions)", sim.ComboCount());
-            DrawFontCentered(dl, fonts.small, ImVec2(sw * 0.5f, bP1.y + 12.0f), pal::PlasmaViolet, cBuf);
-        }
-    } else if (!sim.WaveActive() && !sim.IsSandbox() && !sim.IsRelicDraftOpen()) {
+        ImGui::End();
+        ImGui::PopStyleVar(2);
+    } else if (!sim.WaveActive() && !sim.IsSandbox()) {
         const float wW = std::min(660.0f, sw - 40.0f);
         ImVec2 wP0(sw * 0.5f - wW * 0.5f, 66.0f);
         ImVec2 wP1(wP0.x + wW, wP0.y + 46.0f);
@@ -709,9 +932,10 @@ HelioHudActions HelioclastHUD::Draw(
         ImGui::PopStyleVar(2);
     }
 
-    // 6. Bottom Sculpted Optical Construct Dock + 3 Commander Powers
+    // 6. Bottom Sculpted Optical Construct Dock + 3 Commander Powers (always fits cleanly & keeps LUX badge clear!)
     {
-        const float dockW = compact ? std::min(sw - 20.0f, 640.0f) : 840.0f;
+        const float maxDockW = std::max(540.0f, sw - (compact ? 24.0f : 188.0f));
+        const float dockW = std::min(840.0f, maxDockW);
         const float dockH = 92.0f;
         ImVec2 dkP0(sw * 0.5f - dockW * 0.5f, sh - 10.0f - dockH);
         ImVec2 dkP1(dkP0.x + dockW, dkP0.y + dockH);
@@ -724,10 +948,13 @@ HelioHudActions HelioclastHUD::Draw(
             ImDrawList* dl = ImGui::GetWindowDrawList();
             DrawPanel(dl, dkP0, dkP1, pal::BronzeFrame, 10.0f, 236);
 
+            const float powersW = (dockW >= 720.0f) ? 204.0f : 148.0f;
+            const float availConstructsW = dockW - powersW - 34.0f;
+            const float cw = std::clamp((availConstructsW - 30.0f) / 6.0f, 62.0f, 96.0f);
             const char* cNames[6] = {"Mirror", "Prism", "Condenser", "Collector", "Amplifier", "Singularity"};
+            const char* cShort[6] = {"Mirror", "Prism", "Cond.", "Coll.", "Amp", "Singul."};
             const ImU32 cCols[6]  = {pal::IvoryText, pal::LagoonTeal, pal::SolarGold, IM_COL32(64, 175, 255, 255), pal::Emerald, pal::PlasmaViolet};
-            const float cw = compact ? 74.0f : 96.0f;
-            float cx = dkP0.x + 14.0f;
+            float cx = dkP0.x + 12.0f;
             for (int i = 0; i < 6; ++i) {
                 auto kind = static_cast<ConstructKind>(i);
                 int cost = HelioclastSim::ConstructCost(kind);
@@ -754,89 +981,94 @@ HelioHudActions HelioclastHUD::Draw(
                 DrawPanel(dl, cp, cp1, sel ? pal::SolarGold : (hov ? cCols[i] : pal::BronzeDim), 6.0f, afford ? 236 : 145);
                 DrawConstructGlyph(dl, ImVec2(cp.x + cw * 0.5f, cp.y + 18.0f), 10.0f, kind, afford ? cCols[i] : pal::MutedStone);
                 char hdr[24], sub[16];
-                std::snprintf(hdr, sizeof(hdr), "[%d] %s", i + 1, cNames[i]);
+                std::snprintf(hdr, sizeof(hdr), "[%d] %s", i + 1, cw < 82.0f ? cShort[i] : cNames[i]);
                 std::snprintf(sub, sizeof(sub), "%d", cost);
                 DrawFontCentered(dl, fonts.small, ImVec2(cp.x + cw * 0.5f, cp.y + 37.0f), afford ? pal::IvoryText : pal::MutedStone, hdr);
 
                 // High-contrast Price Pill with Mini Golden Coin
-                ImVec2 pr0(cp.x + 12.0f, cp.y + 47.0f), pr1(cp1.x - 12.0f, cp1.y - 3.0f);
+                ImVec2 pr0(cp.x + 8.0f, cp.y + 47.0f), pr1(cp1.x - 8.0f, cp1.y - 3.0f);
                 dl->AddRectFilled(pr0, pr1, afford ? IM_COL32(28, 52, 34, 225) : IM_COL32(58, 18, 22, 225), 4.0f);
-                dl->AddCircleFilled(ImVec2(pr0.x + 12.0f, (pr0.y + pr1.y) * 0.5f), 4.2f, afford ? pal::SolarGold : pal::Crimson);
+                dl->AddCircleFilled(ImVec2(pr0.x + 10.0f, (pr0.y + pr1.y) * 0.5f), 4.0f, afford ? pal::SolarGold : pal::Crimson);
                 DrawFontCentered(dl, fonts.small, ImVec2(cp.x + cw * 0.5f + 5.0f, (pr0.y + pr1.y) * 0.5f),
                                  afford ? pal::SolarGold : pal::Crimson, sub);
                 ImGui::EndDisabled();
                 ImGui::PopID();
-                cx += cw + 6.0f;
+                cx += cw + 5.0f;
             }
 
-            // 3 Commander Active Powers on right of dock
-            if (!compact) {
-                float px = dkP1.x - 216.0f;
+            // 3 Commander Active Powers on right of dock (always available, even in compact viewports)
+            {
+                const float px = dkP1.x - powersW - 10.0f;
+                const float halfPW = (powersW - 6.0f) * 0.5f;
+                const bool tight = (powersW < 175.0f);
                 bool flareReady = (sim.SolarFlareCooldown() <= 0.05f);
                 char fLbl[24];
                 if (sim.SolarFlareTimer() > 0.1f) std::snprintf(fLbl, sizeof(fLbl), "FLARE %.0fs", sim.SolarFlareTimer());
-                else if (flareReady) std::snprintf(fLbl, sizeof(fLbl), "[Space] Flare");
+                else if (flareReady) std::snprintf(fLbl, sizeof(fLbl), tight ? "Flare" : "[Space] Flare");
                 else std::snprintf(fLbl, sizeof(fLbl), "%.0fs", sim.SolarFlareCooldown());
-                ImGui::BeginDisabled(!flareReady);
-                if (DrawBtn("##FlareBtn", ImVec2(px, dkP0.y + 12.0f), ImVec2(98.0f, 30.0f), fLbl, pal::SolarGold, flareReady, fonts.small, dl)) {
+                if (DrawBtn("##FlareBtn", ImVec2(px, dkP0.y + 12.0f), ImVec2(halfPW, 30.0f), fLbl, pal::SolarGold, flareReady, fonts.small, dl, !flareReady)) {
                     actions.triggerSolarFlare = true;
                 }
-                ImGui::EndDisabled();
 
                 bool novaReady = (sim.NovaCooldown() <= 0.05f);
                 char nLbl[24];
-                if (novaReady) std::snprintf(nLbl, sizeof(nLbl), "[F] Nova");
+                if (novaReady) std::snprintf(nLbl, sizeof(nLbl), tight ? "Nova" : "[F] Nova");
                 else std::snprintf(nLbl, sizeof(nLbl), "%.0fs", sim.NovaCooldown());
-                ImGui::BeginDisabled(!novaReady);
-                if (DrawBtn("##NovaBtn", ImVec2(px + 104.0f, dkP0.y + 12.0f), ImVec2(98.0f, 30.0f), nLbl, pal::PlasmaViolet, novaReady, fonts.small, dl)) {
+                if (DrawBtn("##NovaBtn", ImVec2(px + halfPW + 6.0f, dkP0.y + 12.0f), ImVec2(halfPW, 30.0f), nLbl, pal::PlasmaViolet, novaReady, fonts.small, dl, !novaReady)) {
                     actions.triggerChromaticNova = true;
                 }
-                ImGui::EndDisabled();
 
                 bool orbReady = (sim.OrbitalCooldown() <= 0.05f);
                 char oLbl[32];
-                if (orbReady) std::snprintf(oLbl, sizeof(oLbl), "[G] Orbital Solar Strike");
-                else std::snprintf(oLbl, sizeof(oLbl), "Orbital Strike (%.0fs)", sim.OrbitalCooldown());
-                ImGui::BeginDisabled(!orbReady);
-                if (DrawBtn("##OrbBtn", ImVec2(px, dkP0.y + 48.0f), ImVec2(202.0f, 30.0f), oLbl, pal::Crimson, orbReady, fonts.small, dl)) {
-                    actions.triggerOrbitalStrike = true;
+                if (orbReady) std::snprintf(oLbl, sizeof(oLbl), tight ? "[G] Orbital Strike" : "[G] Orbital Solar Strike");
+                else std::snprintf(oLbl, sizeof(oLbl), "Orbital (%.0fs)", sim.OrbitalCooldown());
+                if (DrawBtn("##OrbBtn", ImVec2(px, dkP0.y + 48.0f), ImVec2(powersW, 30.0f), oLbl, pal::Crimson, orbReady, fonts.small, dl, !orbReady)) {
+                    actions.triggerOrbitalStrikeFromHud = true;
                 }
-                ImGui::EndDisabled();
             }
         }
         ImGui::End();
         ImGui::PopStyleVar(2);
     }
 
-    // 7. AI Commander Brain Card (when [B] AI Vision is active)
+    // 7. AI Commander Brain Card (when [B] AI Vision is active, inside click-capturing window)
     if (showAiOverlay) {
         const auto& cmd = sim.Commander();
         const float aw = 290.0f, ah = 158.0f;
         const float aiTopY = sim.IsSandbox() ? 228.0f : 72.0f;
         ImVec2 ap0(14.0f, aiTopY), ap1(14.0f + aw, aiTopY + ah);
-        ImDrawList* dl = ImGui::GetBackgroundDrawList();
-        DrawPanel(dl, ap0, ap1, pal::PlasmaViolet, 8.0f, 232);
-        DrawFontText(dl, fonts.small, ImVec2(ap0.x + 12.0f, ap0.y + 10.0f), pal::LagoonTeal, "AI VISION: COMMANDER & A* GRID");
-        char buf[96];
-        std::snprintf(buf, sizeof(buf), "Stance: %s (Cap: %d%%)", cmd.stanceName.c_str(), cmd.counterPct);
-        DrawFontText(dl, fonts.small, ImVec2(ap0.x + 12.0f, ap0.y + 32.0f), cmd.mercyActive ? pal::Emerald : pal::SolarGold, buf);
-        dl->AddText(fonts.small, 0.0f, ImVec2(ap0.x + 12.0f, ap0.y + 52.0f), pal::IvoryText, cmd.counterReason.c_str(), nullptr, aw - 24.0f);
+        ImGui::SetNextWindowPos(ap0, ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(aw, ah), ImGuiCond_Always);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        ImGui::SetNextWindowBgAlpha(0.0f);
+        if (ImGui::Begin("##HelioAiBrainCard", nullptr, wFlags)) {
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            DrawPanel(dl, ap0, ap1, pal::PlasmaViolet, 8.0f, 232);
+            DrawFontText(dl, fonts.small, ImVec2(ap0.x + 12.0f, ap0.y + 10.0f), pal::LagoonTeal, "AI VISION: COMMANDER & A* GRID");
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "Stance: %s (Cap: %d%%)", cmd.stanceName.c_str(), cmd.counterPct);
+            DrawFontText(dl, fonts.small, ImVec2(ap0.x + 12.0f, ap0.y + 32.0f), cmd.mercyActive ? pal::Emerald : pal::SolarGold, buf);
+            dl->AddText(fonts.small, 0.0f, ImVec2(ap0.x + 12.0f, ap0.y + 52.0f), pal::IvoryText, cmd.counterReason.c_str(), nullptr, aw - 24.0f);
 
-        // Spectrum Share Bars (R / G / B / W)
-        float bx = ap0.x + 12.0f, by = ap0.y + 98.0f, bw = aw - 24.0f;
-        float shares[4] = {cmd.redShare, cmd.greenShare, cmd.blueShare, cmd.whiteShare};
-        ImU32 sCols[4] = {pal::Crimson, pal::Emerald, pal::LagoonTeal, pal::IvoryText};
-        dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + bw, by + 10.0f), IM_COL32(18, 20, 28, 220), 3.0f);
-        float curX = bx;
-        for (int s = 0; s < 4; ++s) {
-            float seg = bw * std::clamp(shares[s], 0.0f, 1.0f);
-            if (seg > 1.0f) dl->AddRectFilled(ImVec2(curX, by), ImVec2(curX + seg, by + 10.0f), sCols[s], 2.0f);
-            curX += seg;
+            // Spectrum Share Bars (R / G / B / W)
+            float bx = ap0.x + 12.0f, by = ap0.y + 98.0f, bw = aw - 24.0f;
+            float shares[4] = {cmd.redShare, cmd.greenShare, cmd.blueShare, cmd.whiteShare};
+            ImU32 sCols[4] = {pal::Crimson, pal::Emerald, pal::LagoonTeal, pal::IvoryText};
+            dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + bw, by + 10.0f), IM_COL32(18, 20, 28, 220), 3.0f);
+            float curX = bx;
+            for (int s = 0; s < 4; ++s) {
+                float seg = bw * std::clamp(shares[s], 0.0f, 1.0f);
+                if (seg > 1.0f) dl->AddRectFilled(ImVec2(curX, by), ImVec2(curX + seg, by + 10.0f), sCols[s], 2.0f);
+                curX += seg;
+            }
+            std::snprintf(buf, sizeof(buf), "Arena Fitness: %d/100  |  Relics: %d  |  Score: %d",
+                          sim.ArenaFitnessScore(), sim.TotalRelics(), sim.HighScore());
+            DrawFontText(dl, fonts.small, ImVec2(ap0.x + 12.0f, ap0.y + 120.0f), pal::BronzeBright, buf);
+            DrawFontText(dl, fonts.small, ImVec2(ap0.x + 12.0f, ap0.y + 136.0f), pal::LagoonTeal, "Cyan lines = live A* laser-avoidance paths");
         }
-        std::snprintf(buf, sizeof(buf), "Arena Fitness: %d/100  |  Relics: %d  |  Score: %d",
-                      sim.ArenaFitnessScore(), sim.TotalRelics(), sim.HighScore());
-        DrawFontText(dl, fonts.small, ImVec2(ap0.x + 12.0f, ap0.y + 120.0f), pal::BronzeBright, buf);
-        DrawFontText(dl, fonts.small, ImVec2(ap0.x + 12.0f, ap0.y + 136.0f), pal::LagoonTeal, "Cyan lines = live A* laser-avoidance paths");
+        ImGui::End();
+        ImGui::PopStyleVar(2);
     }
 
     // 8. Clash-of-Clans Style Spotlight Pop-Up Companion: LUX, the Prism Sprite
@@ -933,150 +1165,6 @@ HelioHudActions HelioclastHUD::Draw(
             ImGui::End();
             ImGui::PopStyleVar(2);
         }
-    }
-
-    // 9. Synergy Relic Draft Modal (SINGLE FULLSCREEN HOST — ZERO SCRIM Z-ORDER LOCK!)
-    if (sim.IsRelicDraftOpen() && sim.Mode() == HelioMode::Playing) {
-        const float rw = 660.0f, rh = 250.0f;
-        ImVec2 rp0((sw - rw) * 0.5f, (sh - rh) * 0.5f);
-        ImVec2 rp1(rp0.x + rw, rp0.y + rh);
-        ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
-        ImGui::SetNextWindowSize(ImVec2(sw, sh), ImGuiCond_Always);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-        ImGui::SetNextWindowBgAlpha(0.0f);
-        if (ImGui::Begin("##RelicDraft", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoNavInputs | ImGuiWindowFlags_NoNavFocus)) {
-            ImDrawList* dl = ImGui::GetWindowDrawList();
-            dl->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(sw, sh), IM_COL32(4, 6, 12, 138));
-            DrawPanel(dl, rp0, rp1, pal::SolarGold, 12.0f, 246);
-            DrawFontCentered(dl, fonts.heading, ImVec2(sw * 0.5f, rp0.y + 30.0f), pal::SolarGold, "CHOOSE AN OPTICAL SYNERGY RELIC");
-            const auto& choices = sim.DraftChoices();
-            float cardW = (rw - 64.0f) / 3.0f;
-            for (int c = 0; c < 3; ++c) {
-                ImVec2 c0(rp0.x + 20.0f + static_cast<float>(c) * (cardW + 12.0f), rp0.y + 58.0f);
-                ImVec2 c1(c0.x + cardW, rp1.y - 20.0f);
-                ImGui::SetCursorScreenPos(c0);
-                if (ImGui::InvisibleButton(("##RelCard" + std::to_string(c)).c_str(), ImVec2(cardW, c1.y - c0.y))) {
-                    actions.pickRelicIdx = c;
-                }
-                bool hov = ImGui::IsItemHovered();
-                DrawPanel(dl, c0, c1, hov ? pal::Emerald : pal::LagoonTeal, 8.0f, hov ? 245 : 225);
-                DrawFontCentered(dl, fonts.body, ImVec2(c0.x + cardW * 0.5f, c0.y + 28.0f), pal::SolarGold, RelicName(choices[c]));
-                dl->AddText(fonts.small, 0.0f, ImVec2(c0.x + 14.0f, c0.y + 56.0f), pal::IvoryText,
-                            RelicDesc(choices[c]), nullptr, cardW - 28.0f);
-                DrawFontCentered(dl, fonts.small, ImVec2(c0.x + cardW * 0.5f, c1.y - 22.0f), hov ? pal::Emerald : pal::LagoonTeal, "CLICK TO EQUIP");
-            }
-        }
-        ImGui::End();
-        ImGui::PopStyleVar(2);
-    }
-
-    // 9b. HELIOCLAST Controls, Enemy Weaknesses & Optical Alchemy Codex [H] (SINGLE FULLSCREEN HOST!)
-    if (showHelpModal) {
-        const float hw = std::min(740.0f, sw - 48.0f);
-        const float hh = std::min(430.0f, sh - 60.0f);
-        ImVec2 hp0((sw - hw) * 0.5f, (sh - hh) * 0.5f);
-        ImVec2 hp1(hp0.x + hw, hp0.y + hh);
-        ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
-        ImGui::SetNextWindowSize(ImVec2(sw, sh), ImGuiCond_Always);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-        ImGui::SetNextWindowBgAlpha(0.0f);
-        if (ImGui::Begin("##HelioHelpModal", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoNavInputs | ImGuiWindowFlags_NoNavFocus)) {
-            ImDrawList* dl = ImGui::GetWindowDrawList();
-            dl->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(sw, sh), IM_COL32(4, 6, 12, 144));
-            DrawPanel(dl, hp0, hp1, pal::LagoonTeal, 12.0f, 248);
-            DrawFontText(dl, fonts.heading, ImVec2(hp0.x + 22.0f, hp0.y + 16.0f), pal::SolarGold, "HELIOCLAST  -  OPTICAL FOUNDRY GUIDE");
-            if (DrawBtn("##HHelpClose", ImVec2(hp1.x - 110.0f, hp0.y + 14.0f), ImVec2(92.0f, 28.0f), "Close [H]", pal::BronzeFrame, false, fonts.small, dl)) {
-                actions.toggleHelpModal = true;
-            }
-            dl->AddLine(ImVec2(hp0.x + 22.0f, hp0.y + 52.0f), ImVec2(hp1.x - 22.0f, hp0.y + 52.0f), pal::BronzeDim, 1.2f);
-
-            ImGui::SetCursorScreenPos(ImVec2(hp0.x + 22.0f, hp0.y + 62.0f));
-            ImGui::BeginChild("##HelioHelpBody", ImVec2(hw - 44.0f, hh - 122.0f), false);
-            if (ImGui::BeginTable("##HelioHelpTbl", 2, ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchSame)) {
-                ImGui::TableNextColumn();
-                ImGui::TextColored(ImVec4(0.35f, 0.88f, 0.94f, 1.0f), "CONTROLS & CAMERA");
-                ImGui::BulletText("[1-6]            Select Construct to build");
-                ImGui::BulletText("Left-Click       Place / Select / Drag Tower");
-                ImGui::BulletText("Gold Orb / Q,E   Aim laser or rotate construct");
-                ImGui::BulletText("Right-Click      Cancel build / Orbit camera");
-                ImGui::BulletText("WASD / Scroll    Pan & Zoom observatory");
-                ImGui::BulletText("[Enter] / [Del]  Send Next Wave / Sell Tower");
-                ImGui::BulletText("[B] / [Tab]      AI Vision / 3D Dev Inspector");
-                ImGui::Spacing();
-                ImGui::TextColored(ImVec4(0.98f, 0.78f, 0.35f, 1.0f), "COMMANDER ABILITIES");
-                ImGui::BulletText("[Space] Solar Flare   2.4x laser power (6s)");
-                ImGui::BulletText("[F]     Chromatic Nova Arena-wide blast + slow");
-                ImGui::BulletText("[G]     Orbital Strike 240 dmg + Armor Melt");
-
-                ImGui::TableNextColumn();
-                ImGui::TextColored(ImVec4(0.85f, 0.45f, 1.0f, 1.0f), "CROSS-BEAM OPTICAL ALCHEMY");
-                ImGui::BulletText("RED + BLUE   Thermal-Shock (heavy burst + slow)");
-                ImGui::BulletText("RED + GREEN  Harmonic Melt (1.85x dmg taken)");
-                ImGui::BulletText("GREEN + BLUE Cryo Shatter (3.5s deep freeze)");
-                ImGui::Spacing();
-                ImGui::TextColored(ImVec4(0.35f, 0.94f, 0.58f, 1.0f), "ENEMY COLOR WEAKNESSES");
-                ImGui::BulletText("Basalt Hulk       Weak to RED IR beams");
-                ImGui::BulletText("Phase Wraith      Weak to BLUE UV beams");
-                ImGui::BulletText("Hydra Cluster     Hit with GREEN to stop heal");
-                ImGui::BulletText("Umbra Stalker     Cloaked - weak to WHITE");
-                ImGui::BulletText("Eclipse Sovereign Shield cycles R/G/B every 6s");
-                ImGui::EndTable();
-            }
-            ImGui::EndChild();
-
-            if (DrawBtn("##HHelpRet", ImVec2(sw * 0.5f - 120.0f, hp1.y - 48.0f), ImVec2(240.0f, 34.0f), "RETURN TO FOUNDRY [H]", pal::Emerald, true, fonts.body, dl)) {
-                actions.toggleHelpModal = true;
-            }
-        }
-        ImGui::End();
-        ImGui::PopStyleVar(2);
-    }
-
-    // 10. Pause / Victory / Defeat Modal (SINGLE FULLSCREEN HOST — ZERO SCRIM Z-ORDER LOCK!)
-    if (sim.Mode() != HelioMode::Playing) {
-        const float mW = 440.0f;
-        const float mH = 250.0f;
-        ImVec2 mp0((sw - mW) * 0.5f, (sh - mH) * 0.5f);
-        ImVec2 mp1(mp0.x + mW, mp0.y + mH);
-        ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
-        ImGui::SetNextWindowSize(ImVec2(sw, sh), ImGuiCond_Always);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-        ImGui::SetNextWindowBgAlpha(0.0f);
-        if (ImGui::Begin("##HelioEndModal", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoNavInputs | ImGuiWindowFlags_NoNavFocus)) {
-            ImDrawList* dl = ImGui::GetWindowDrawList();
-            dl->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(sw, sh), IM_COL32(4, 6, 12, 138));
-            ImU32 acc = (sim.Mode() == HelioMode::Victory) ? pal::Emerald
-                      : ((sim.Mode() == HelioMode::Defeat) ? pal::Crimson : pal::BronzeBright);
-            DrawPanel(dl, mp0, mp1, acc, 12.0f, 246);
-            const char* ttl = (sim.Mode() == HelioMode::Victory) ? "ECLIPSE SHATTERED!"
-                            : ((sim.Mode() == HelioMode::Defeat) ? "SOLAR HEART EXTINGUISHED" : "FOUNDRY PAUSED");
-            DrawFontCentered(dl, fonts.heading, ImVec2(sw * 0.5f, mp0.y + 42.0f), acc, ttl);
-            char st[96];
-            std::snprintf(st, sizeof(st), "Wave %d  |  Alchemy Combos: %d  |  Bosses: %d",
-                          sim.Wave(), sim.ThermalShocksTotal(), sim.BossesDefeated());
-            DrawFontCentered(dl, fonts.body, ImVec2(sw * 0.5f, mp0.y + 92.0f), pal::IvoryText, st);
-
-            if (sim.Mode() == HelioMode::Paused) {
-                if (DrawBtn("##HRes", ImVec2(mp0.x + 56.0f, mp0.y + 136.0f), ImVec2(328.0f, 36.0f), "Resume Foundry [Esc]", pal::Emerald, true, fonts.body, dl)) {
-                    actions.togglePauseModal = true;
-                }
-            } else if (sim.Mode() == HelioMode::Victory) {
-                if (DrawBtn("##HEndless", ImVec2(mp0.x + 56.0f, mp0.y + 136.0f), ImVec2(328.0f, 36.0f), "Continue Endless Mode", pal::PlasmaViolet, true, fonts.body, dl)) {
-                    actions.continueEndless = true;
-                }
-            }
-            if (DrawBtn("##HRst", ImVec2(mp0.x + 56.0f, mp0.y + 182.0f), ImVec2(158.0f, 36.0f), "Restart Arena", pal::BronzeBright, false, fonts.small, dl)) {
-                actions.restartGame = true;
-            }
-            if (DrawBtn("##HSwG", ImVec2(mp0.x + 226.0f, mp0.y + 182.0f), ImVec2(158.0f, 36.0f), "Switch Game", pal::LagoonTeal, false, fonts.small, dl)) {
-                actions.returnToHub = true;
-            }
-        }
-        ImGui::End();
-        ImGui::PopStyleVar(2);
     }
 
     return actions;

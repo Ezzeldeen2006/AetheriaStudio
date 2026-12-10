@@ -61,6 +61,7 @@ bool IBLBaker::Initialize(rhi::ShaderManager& shaders) {
         glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
     }
 
+    hasBaked_ = false;
     initialized_ = true;
     return true;
 }
@@ -70,15 +71,17 @@ void IBLBaker::Shutdown() {
     irradianceCube_.Reset();
     prefilterCube_.Reset();
     brdfLut_.Reset();
+    hasBaked_ = false;
     initialized_ = false;
 }
 
 void IBLBaker::BakeIfNeeded(const glm::vec3& sunDir, rhi::ShaderManager& shaders, rhi::Buffer& uboPostFx, bool force) {
     if (!initialized_) return;
-    if (!force && glm::dot(sunDir, lastSunDir_) > 0.9992f) {
+    if (!force && hasBaked_ && glm::dot(sunDir, lastSunDir_) > 0.9992f) {
         return;
     }
     lastSunDir_ = sunDir;
+    hasBaked_ = true;
 
     glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION, 10, -1, "IBLBaker_SplitSum");
 

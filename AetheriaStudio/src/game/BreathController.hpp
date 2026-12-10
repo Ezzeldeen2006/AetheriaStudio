@@ -88,6 +88,7 @@ private:
 
     BreathState state_;
     glm::vec4 lastCursorProbe_{0.0f, 0.0f, 0.0f, 0.0f};
+    float seaLevel_ = 0.0f;
     bool hasGpuProbe_ = false;
     std::array<glm::vec3, 16> spiritRibbon_{};
     bool ribbonInit_ = false;

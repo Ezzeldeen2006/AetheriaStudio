@@ -15,10 +15,21 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace primordia::audio {
 
@@ -33,6 +44,111 @@ inline float MidiToFreq(int midi) noexcept {
 inline float WrapPhase(float p) noexcept {
     p -= std::floor(p);
     return p;
+}
+
+std::filesystem::path GetExecutableDir() {
+#ifdef _WIN32
+    char buf[MAX_PATH]{};
+    DWORD len = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        return std::filesystem::path(buf).parent_path();
+    }
+#endif
+    return {};
+}
+
+std::filesystem::path ResolveVoiceWavPath(const std::string& filename) {
+    std::error_code ec;
+    std::vector<std::filesystem::path> candidates = {
+        std::filesystem::path("data/audio/vo") / filename,
+        std::filesystem::path("../data/audio/vo") / filename,
+        std::filesystem::path("../../data/audio/vo") / filename,
+        std::filesystem::path(filename)
+    };
+    const auto exeDir = GetExecutableDir();
+    if (!exeDir.empty()) {
+        candidates.push_back(exeDir / "data/audio/vo" / filename);
+        candidates.push_back(exeDir / "../data/audio/vo" / filename);
+        candidates.push_back(exeDir / "../../data/audio/vo" / filename);
+    }
+    for (const auto& c : candidates) {
+        if (std::filesystem::exists(c, ec) && std::filesystem::is_regular_file(c, ec)) {
+            return c;
+        }
+    }
+    return {};
+}
+
+bool DecodeVoiceWavMono(const std::filesystem::path& resolved, uint32_t devRate, std::vector<float>& outSamples) {
+    std::ifstream ifs(resolved, std::ios::binary);
+    if (!ifs.is_open()) return false;
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    if (bytes.size() < 44 || std::memcmp(bytes.data(), "RIFF", 4) != 0 || std::memcmp(bytes.data() + 8, "WAVE", 4) != 0) {
+        return false;
+    }
+
+    uint16_t audioFmt = 0, channels = 1, bitsPerSample = 16;
+    uint32_t sampleRate = 48000;
+    const uint8_t* dataPtr = nullptr;
+    uint32_t dataSize = 0;
+
+    size_t off = 12;
+    while (off + 8 <= bytes.size()) {
+        uint32_t chunkSize = 0;
+        std::memcpy(&chunkSize, bytes.data() + off + 4, 4);
+        if (off + 8 + chunkSize > bytes.size()) break;
+        if (std::memcmp(bytes.data() + off, "fmt ", 4) == 0 && chunkSize >= 16) {
+            std::memcpy(&audioFmt, bytes.data() + off + 8, 2);
+            std::memcpy(&channels, bytes.data() + off + 10, 2);
+            std::memcpy(&sampleRate, bytes.data() + off + 12, 4);
+            std::memcpy(&bitsPerSample, bytes.data() + off + 22, 2);
+        } else if (std::memcmp(bytes.data() + off, "data", 4) == 0) {
+            dataPtr = bytes.data() + off + 8;
+            dataSize = chunkSize;
+        }
+        off += 8 + chunkSize + (chunkSize & 1u);
+    }
+    if (audioFmt != 1 || bitsPerSample != 16 || channels == 0 || !dataPtr || dataSize < 2) {
+        return false;
+    }
+
+    const size_t totalFrames = dataSize / (2u * channels);
+    if (totalFrames == 0) return false;
+    std::vector<float> mono(totalFrames);
+    for (size_t f = 0; f < totalFrames; ++f) {
+        float sum = 0.0f;
+        for (uint16_t ch = 0; ch < channels; ++ch) {
+            int16_t s = 0;
+            std::memcpy(&s, dataPtr + (f * channels + ch) * 2u, 2);
+            sum += static_cast<float>(s) * (1.0f / 32768.0f);
+        }
+        mono[f] = sum / static_cast<float>(channels);
+    }
+
+    // Resample if WAV sample rate differs from actual playback device sample rate
+    if (sampleRate != devRate && sampleRate > 1000u && totalFrames > 1) {
+        const double ratio = static_cast<double>(sampleRate) / static_cast<double>(devRate);
+        const size_t outCount = std::max<size_t>(1u, static_cast<size_t>(static_cast<double>(totalFrames) / ratio));
+        outSamples.resize(outCount);
+        for (size_t i = 0; i < outCount; ++i) {
+            double srcPos = static_cast<double>(i) * ratio;
+            size_t i0 = std::min(static_cast<size_t>(srcPos), totalFrames - 1);
+            size_t i1 = std::min(i0 + 1, totalFrames - 1);
+            float frac = static_cast<float>(srcPos - static_cast<double>(i0));
+            outSamples[i] = mono[i0] * (1.0f - frac) + mono[i1] * frac;
+        }
+    } else {
+        outSamples = std::move(mono);
+    }
+
+    // 5 ms smooth fade-in / fade-out anti-click guard
+    const size_t fadeN = std::min<size_t>(outSamples.size() / 4u, static_cast<size_t>(devRate / 200u));
+    for (size_t i = 0; i < fadeN; ++i) {
+        float g = static_cast<float>(i) / static_cast<float>(std::max<size_t>(fadeN, 1u));
+        outSamples[i] *= g;
+        outSamples[outSamples.size() - 1u - i] *= g;
+    }
+    return !outSamples.empty();
 }
 
 } // namespace
@@ -66,6 +182,7 @@ struct AudioEngine::Impl {
     float lpSurf = 0.0f;
     float lpLava = 0.0f;
     float hpSteamPrev = 0.0f;
+    float hpHatPrev = 0.0f;
     float lpBreath = 0.0f;
     float phaseSurfLfo = 0.0f;
     float phaseRumble = 0.0f;
@@ -128,9 +245,15 @@ struct AudioEngine::Impl {
     // Spoken Voiceover PCM Channel (48 kHz mono float, swapped safely under voiceMutex)
     std::mutex voiceMutex;
     std::vector<float> voiceSamples;
+    std::deque<std::vector<float>> voiceQueue;
     size_t voiceCursor = 0;
+    size_t voiceGapSamples = 0;
     std::atomic<bool> voicePlaying{false};
+    std::atomic<float> voiceLevel{0.0f};
+    std::atomic<float> voiceProgress{1.0f};
+    std::atomic<float> voiceDurationSec{0.0f};
     float smoothVoiceDuck = 1.0f;
+    float smoothVoiceEnv = 0.0f;
 
     float NextNoise() noexcept {
         rng = rng * 1664525u + 1013904223u;
@@ -345,7 +468,8 @@ void AudioEngine::Impl::DataCallback(ma_device* pDevice, void* pOutput, const vo
             st->percEnv *= std::exp(-invSr * 16.0f);
         }
         if (st->hatEnv > 0.002f) {
-            float hpN = n - st->hpSteamPrev;
+            float hpN = n - st->hpHatPrev;
+            st->hpHatPrev = n * 0.82f + st->hpHatPrev * 0.18f;
             musicPerc += hpN * st->hatEnv * 0.06f;
             st->hatEnv *= std::exp(-invSr * 34.0f);
         }
@@ -479,29 +603,57 @@ void AudioEngine::Impl::DataCallback(ma_device* pDevice, void* pOutput, const vo
             st->commEnv *= std::exp(-invSr * (st->commUrgent ? 5.5f : 8.5f));
         }
 
-        // 12. Real Spoken Cutscene Voiceover Channel (auto-ducks music & ambient SFX cleanly, respects mute!)
+        // 12. Real Spoken Cutscene Voiceover Channel (auto-ducks music, ambient & heavy booms; queues cleanly!)
         float voiceSig = 0.0f;
         bool hasVoice = false;
         if (voiceLocked && st->voicePlaying.load(std::memory_order_relaxed)) {
-            if (st->voiceCursor < st->voiceSamples.size()) {
+            if (st->voiceGapSamples > 0) {
+                --st->voiceGapSamples;
+                hasVoice = true;
+            } else if (st->voiceCursor < st->voiceSamples.size()) {
                 voiceSig = st->voiceSamples[st->voiceCursor++];
+                hasVoice = true;
+            } else if (!st->voiceQueue.empty()) {
+                st->voiceSamples = std::move(st->voiceQueue.front());
+                st->voiceQueue.pop_front();
+                st->voiceCursor = 0;
+                st->voiceGapSamples = static_cast<size_t>(sr * 0.35f);
+                st->voiceDurationSec.store(static_cast<float>(st->voiceSamples.size()) * invSr, std::memory_order_relaxed);
+                st->voiceProgress.store(0.0f, std::memory_order_relaxed);
                 hasVoice = true;
             } else {
                 st->voicePlaying.store(false, std::memory_order_relaxed);
+                st->voiceProgress.store(1.0f, std::memory_order_relaxed);
             }
         }
-        const float targetDuck = hasVoice ? 0.28f : 1.0f;
-        st->smoothVoiceDuck += (targetDuck - st->smoothVoiceDuck) * (1.0f - std::exp(-invSr * 9.0f));
 
-        // Duck continuous ambient beds (surf, volcanic rumble, steam, breath, drums) while dialogue plays
+        // Smooth voice amplitude follower (fast attack, natural speech release) for waveform bars
+        const float absV = std::abs(voiceSig);
+        const float envRate = (absV > st->smoothVoiceEnv) ? 65.0f : 14.0f;
+        st->smoothVoiceEnv += (absV - st->smoothVoiceEnv) * (1.0f - std::exp(-invSr * envRate));
+
+        const float targetDuck = hasVoice ? 0.22f : 1.0f;
+        const float duckRate = hasVoice ? 14.0f : 5.5f;
+        st->smoothVoiceDuck += (targetDuck - st->smoothVoiceDuck) * (1.0f - std::exp(-invSr * duckRate));
+
+        // Duck continuous ambient beds AND heavy booms/thunder so dialogue is never drowned out
         const float ambientDucked = (surfSig + rumble + sizzle + breathSig + drumSig) * st->smoothVoiceDuck;
-        const float sfx = ambientDucked + chimeSig + boomSig + snapSig + shatterSig + reactSig + thunderSig + commSig;
-        const float voiceGain = std::clamp(st->smoothMasterVol * 1.75f, 0.0f, 0.96f);
+        const float heavySfxDuck = hasVoice ? 0.42f : 1.0f;
+        const float sfx = ambientDucked + (boomSig + thunderSig) * heavySfxDuck
+                        + chimeSig + snapSig + shatterSig + reactSig + commSig;
+        const float voiceGain = std::clamp(st->smoothMasterVol * 1.38f, 0.0f, 1.02f);
         const float mixL = (musL * st->smoothVoiceDuck + sfx) * st->smoothMasterVol + voiceSig * voiceGain;
         const float mixR = (musR * st->smoothVoiceDuck + sfx) * st->smoothMasterVol + voiceSig * voiceGain;
 
         out[i * 2 + 0] = std::tanh(mixL);
         out[i * 2 + 1] = std::tanh(mixR);
+    }
+
+    // Publish buffer-end voice meter & progress atomics once per callback
+    st->voiceLevel.store(std::clamp(st->smoothVoiceEnv * 2.6f, 0.0f, 1.0f), std::memory_order_relaxed);
+    if (voiceLocked && st->voicePlaying.load(std::memory_order_relaxed) && !st->voiceSamples.empty()) {
+        float prog = static_cast<float>(st->voiceCursor) / static_cast<float>(st->voiceSamples.size());
+        st->voiceProgress.store(std::clamp(prog, 0.0f, 1.0f), std::memory_order_relaxed);
     }
 }
 
@@ -605,93 +757,63 @@ bool AudioEngine::PlayVoiceWav(const std::string& filename) {
         StopVoice();
         return false;
     }
-    std::error_code ec;
-    const std::filesystem::path candidates[4] = {
-        std::filesystem::path("data/audio/vo") / filename,
-        std::filesystem::path("../data/audio/vo") / filename,
-        std::filesystem::path("../../data/audio/vo") / filename,
-        std::filesystem::path(filename)
-    };
-    std::filesystem::path resolved;
-    for (const auto& c : candidates) {
-        if (std::filesystem::exists(c, ec) && std::filesystem::is_regular_file(c, ec)) {
-            resolved = c;
-            break;
-        }
-    }
+    const auto resolved = ResolveVoiceWavPath(filename);
     if (resolved.empty()) {
         StopVoice();
         Logger::Instance().Warn("AudioEngine::PlayVoiceWav: missing file " + filename);
         return false;
     }
 
-    std::ifstream ifs(resolved, std::ios::binary);
-    if (!ifs.is_open()) return false;
-    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    if (bytes.size() < 44 || std::memcmp(bytes.data(), "RIFF", 4) != 0 || std::memcmp(bytes.data() + 8, "WAVE", 4) != 0) {
-        return false;
-    }
-
-    uint16_t audioFmt = 0, channels = 1, bitsPerSample = 16;
-    uint32_t sampleRate = 48000;
-    const uint8_t* dataPtr = nullptr;
-    uint32_t dataSize = 0;
-
-    size_t off = 12;
-    while (off + 8 <= bytes.size()) {
-        uint32_t chunkSize = 0;
-        std::memcpy(&chunkSize, bytes.data() + off + 4, 4);
-        if (off + 8 + chunkSize > bytes.size()) break;
-        if (std::memcmp(bytes.data() + off, "fmt ", 4) == 0 && chunkSize >= 16) {
-            std::memcpy(&audioFmt, bytes.data() + off + 8, 2);
-            std::memcpy(&channels, bytes.data() + off + 10, 2);
-            std::memcpy(&sampleRate, bytes.data() + off + 12, 4);
-            std::memcpy(&bitsPerSample, bytes.data() + off + 22, 2);
-        } else if (std::memcmp(bytes.data() + off, "data", 4) == 0) {
-            dataPtr = bytes.data() + off + 8;
-            dataSize = chunkSize;
-        }
-        off += 8 + chunkSize + (chunkSize & 1u);
-    }
-    if (audioFmt != 1 || bitsPerSample != 16 || channels == 0 || !dataPtr || dataSize < 2) {
-        return false;
-    }
-
-    const size_t totalFrames = dataSize / (2u * channels);
-    std::vector<float> mono(totalFrames);
-    for (size_t f = 0; f < totalFrames; ++f) {
-        float sum = 0.0f;
-        for (uint16_t ch = 0; ch < channels; ++ch) {
-            int16_t s = 0;
-            std::memcpy(&s, dataPtr + (f * channels + ch) * 2u, 2);
-            sum += static_cast<float>(s) * (1.0f / 32768.0f);
-        }
-        mono[f] = sum / static_cast<float>(channels);
-    }
-
-    // Linear resample if WAV sample rate differs from actual playback device sample rate
     const uint32_t devRate = (impl_->device.sampleRate > 1000u) ? impl_->device.sampleRate : 48000u;
     std::vector<float> resampled;
-    if (sampleRate != devRate && sampleRate > 1000u && totalFrames > 1) {
-        const double ratio = static_cast<double>(sampleRate) / static_cast<double>(devRate);
-        const size_t outCount = static_cast<size_t>(static_cast<double>(totalFrames) / ratio);
-        resampled.resize(outCount);
-        for (size_t i = 0; i < outCount; ++i) {
-            double srcPos = static_cast<double>(i) * ratio;
-            size_t i0 = std::min(static_cast<size_t>(srcPos), totalFrames - 1);
-            size_t i1 = std::min(i0 + 1, totalFrames - 1);
-            float frac = static_cast<float>(srcPos - static_cast<double>(i0));
-            resampled[i] = mono[i0] * (1.0f - frac) + mono[i1] * frac;
-        }
-    } else {
-        resampled = std::move(mono);
+    if (!DecodeVoiceWavMono(resolved, devRate, resampled)) {
+        StopVoice();
+        Logger::Instance().Warn("AudioEngine::PlayVoiceWav: invalid or unreadable WAV " + resolved.string());
+        return false;
     }
 
+    const float durSec = static_cast<float>(resampled.size()) / static_cast<float>(devRate);
     {
         std::lock_guard<std::mutex> lk(impl_->voiceMutex);
+        impl_->voiceQueue.clear();
         impl_->voiceSamples = std::move(resampled);
         impl_->voiceCursor = 0;
+        impl_->voiceGapSamples = 0;
+        impl_->voiceDurationSec.store(durSec, std::memory_order_relaxed);
+        impl_->voiceProgress.store(0.0f, std::memory_order_relaxed);
         impl_->voicePlaying.store(true, std::memory_order_release);
+    }
+    return true;
+}
+
+bool AudioEngine::QueueVoiceWav(const std::string& filename) {
+    if (!running_ || !impl_ || filename.empty()) return false;
+    if (!IsVoicePlaying()) {
+        return PlayVoiceWav(filename);
+    }
+    const auto resolved = ResolveVoiceWavPath(filename);
+    if (resolved.empty()) {
+        Logger::Instance().Warn("AudioEngine::QueueVoiceWav: missing file " + filename);
+        return false;
+    }
+    const uint32_t devRate = (impl_->device.sampleRate > 1000u) ? impl_->device.sampleRate : 48000u;
+    std::vector<float> resampled;
+    if (!DecodeVoiceWavMono(resolved, devRate, resampled)) {
+        Logger::Instance().Warn("AudioEngine::QueueVoiceWav: invalid WAV " + resolved.string());
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(impl_->voiceMutex);
+        if (!impl_->voicePlaying.load(std::memory_order_relaxed)) {
+            impl_->voiceSamples = std::move(resampled);
+            impl_->voiceCursor = 0;
+            impl_->voiceGapSamples = 0;
+            impl_->voiceDurationSec.store(static_cast<float>(impl_->voiceSamples.size()) / static_cast<float>(devRate), std::memory_order_relaxed);
+            impl_->voiceProgress.store(0.0f, std::memory_order_relaxed);
+            impl_->voicePlaying.store(true, std::memory_order_release);
+        } else if (impl_->voiceQueue.size() < 3) {
+            impl_->voiceQueue.push_back(std::move(resampled));
+        }
     }
     return true;
 }
@@ -699,13 +821,29 @@ bool AudioEngine::PlayVoiceWav(const std::string& filename) {
 void AudioEngine::StopVoice() noexcept {
     if (!impl_) return;
     impl_->voicePlaying.store(false, std::memory_order_release);
+    impl_->voiceLevel.store(0.0f, std::memory_order_relaxed);
+    impl_->voiceProgress.store(1.0f, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(impl_->voiceMutex);
     impl_->voiceSamples.clear();
+    impl_->voiceQueue.clear();
     impl_->voiceCursor = 0;
+    impl_->voiceGapSamples = 0;
 }
 
 bool AudioEngine::IsVoicePlaying() const noexcept {
     return impl_ && impl_->voicePlaying.load(std::memory_order_relaxed);
+}
+
+float AudioEngine::VoiceLevel() const noexcept {
+    return impl_ ? impl_->voiceLevel.load(std::memory_order_relaxed) : 0.0f;
+}
+
+float AudioEngine::VoiceProgress() const noexcept {
+    return impl_ ? impl_->voiceProgress.load(std::memory_order_relaxed) : 1.0f;
+}
+
+float AudioEngine::VoiceDurationSec() const noexcept {
+    return impl_ ? impl_->voiceDurationSec.load(std::memory_order_relaxed) : 0.0f;
 }
 
 } // namespace primordia::audio

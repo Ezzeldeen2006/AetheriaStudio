@@ -50,6 +50,7 @@ public:
         uint64_t seed,
         bool fillOcean = true,
         sim::IslandArchetype archetype = sim::IslandArchetype::VolcanicCove);
+    void LoadGeneratedIsland(sim::IslandHeightfield&& hf, bool fillOcean = true);
 
     void StepFluidTick(const RenderConfig& config, rhi::ShaderManager& shaders, rhi::GpuProfiler* profiler = nullptr);
 
@@ -144,6 +145,8 @@ private:
     bool csmForceAllCascades_ = true;
     glm::vec3 lastCsmSunDir_{0.0f};
     std::array<glm::mat4, rhi::kCsmCascadeCount> lightSpaceMatrices_{};
+    std::array<glm::mat4, rhi::kCsmCascadeCount> renderedLightSpaceMatrices_{};
+    std::array<bool, rhi::kCsmCascadeCount> csmRenderThisFrame_{true, true, true, true};
     glm::vec4 cascadeSplits_{32.0f, 95.0f, 240.0f, 700.0f};
 
     // HDR + Refracted Water/Forward FBO + Feedback-Free Scene & Depth Copies + LDR
