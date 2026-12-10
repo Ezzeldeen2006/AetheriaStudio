@@ -30,7 +30,8 @@ __pycache__/
 *.pyc
 *.log
 
-# Local assistant notes
+# Local assistant notes & R&D docs
+Research/
 AGENTS.md
 GEMINI.md
 **/AGENTS.md

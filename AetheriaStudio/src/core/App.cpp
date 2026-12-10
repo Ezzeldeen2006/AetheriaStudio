@@ -859,7 +859,7 @@ void App::ApplyCliOverrides(const harness::CliOptions& cli) {
 
 void App::ScrollCallback(GLFWwindow* window, double /*xoffset*/, double yoffset) {
     if (auto* app = static_cast<App*>(glfwGetWindowUserPointer(window))) {
-        if (!app->inspector_.WantsMouse()) {
+        if (!app->inspector_.WantsMouse() || app->radialWheelOpen_) {
             app->pendingScroll_ += yoffset;
         }
     }
@@ -1146,62 +1146,23 @@ void App::ProcessInteractiveInput(double dt, bool allowViewportControl) {
         }
     }
 
-    if (!allowViewportControl && !orbiting_) {
-        pendingScroll_ = 0.0;
-        rmbWasDown_ = false;
-        rmbStartedEmpty_ = false;
-        wantInhale_ = false;
-        wantExhale_ = false;
-        leftShiftWasDown_ = false;
-        if (!radialToggleSticky_) radialWheelOpen_ = false;
-        return;
-    }
+    const bool primModalOpen = showHelpModal_ || showCampaignMap_ || cutsceneUi_.IsCutsceneOpen()
+        || inGameCine_.active || director_.Mode() != game::GameMode::Playing;
 
-    bool shiftHeld = (glfwGetKey(win, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS || glfwGetKey(win, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS);
-    bool altHeld   = (glfwGetKey(win, GLFW_KEY_LEFT_ALT) == GLFW_PRESS   || glfwGetKey(win, GLFW_KEY_RIGHT_ALT) == GLFW_PRESS);
-
-    if (allowViewportControl && std::abs(pendingScroll_) > 1e-4) {
-        if (shiftHeld && !renderConfig_.inspectorOpen) {
-            breath_.AdjustRadius(static_cast<float>(pendingScroll_) * 1.5f);
-            radialUsedScroll_ = true;
-            radialWheelOpen_ = false;
-        } else {
-            camera_.Zoom(static_cast<float>(pendingScroll_));
-        }
-        pendingScroll_ = 0.0;
-    }
-
-    if (allowKeyboardNav) {
-        // Standard PC God-Game Camera Rotate & Tilt:
-        //   Arrow keys always work; Q / E / R / F disabled while Inspector uses Q/E/R for ImGuizmo!
-        float yawKey = 0.0f, pitchKey = 0.0f;
-        const bool allowLetterOrbit = !renderConfig_.inspectorOpen;
-        if ((allowLetterOrbit && glfwGetKey(win, GLFW_KEY_Q) == GLFW_PRESS) || glfwGetKey(win, GLFW_KEY_LEFT) == GLFW_PRESS)  yawKey += 85.0f;
-        if ((allowLetterOrbit && glfwGetKey(win, GLFW_KEY_E) == GLFW_PRESS) || glfwGetKey(win, GLFW_KEY_RIGHT) == GLFW_PRESS) yawKey -= 85.0f;
-        if ((allowLetterOrbit && glfwGetKey(win, GLFW_KEY_R) == GLFW_PRESS) || glfwGetKey(win, GLFW_KEY_UP) == GLFW_PRESS)    pitchKey += 55.0f;
-        if ((allowLetterOrbit && glfwGetKey(win, GLFW_KEY_F) == GLFW_PRESS) || glfwGetKey(win, GLFW_KEY_DOWN) == GLFW_PRESS)  pitchKey -= 55.0f;
-        if (std::abs(yawKey) > 1e-3f || std::abs(pitchKey) > 1e-3f) {
-            camera_.Orbit(yawKey * static_cast<float>(dt), pitchKey * static_cast<float>(dt));
-            director_.Tutorial().movedCamera = true;
-        }
-    }
-
-    bool lmb = glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
-    bool rmb = glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
-    bool mmb = glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_MIDDLE) == GLFW_PRESS;
     double mx = 0.0, my = 0.0;
     glfwGetCursorPos(win, &mx, &my);
 
-    // Hold Left-Shift in Play mode -> Fast-Flick 8-Wedge Radial God-Wheel!
-    bool leftShiftDown = (glfwGetKey(win, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS);
-    if (!renderConfig_.inspectorOpen && !showHelpModal_ && !showCampaignMap_
-        && director_.Mode() == game::GameMode::Playing) {
-        if (leftShiftDown && !leftShiftWasDown_) {
+    // Handle Hold-Shift 8-Wedge Radial God-Wheel BEFORE the ImGui mouse-capture early return!
+    // Otherwise ##RadialWheelCapture sets WantsMouse() -> allowViewportControl=false on the very next frame,
+    // which would close & reopen the wheel at 60 Hz while Shift is held.
+    bool shiftHeld = (glfwGetKey(win, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS || glfwGetKey(win, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS);
+    if (!renderConfig_.inspectorOpen && !inspector_.WantsKeyboard() && !primModalOpen) {
+        if (shiftHeld && !leftShiftWasDown_) {
             radialWheelOpen_ = true;
             radialToggleSticky_ = false;
             radialUsedScroll_ = false;
             radialCenter_ = glm::vec2(static_cast<float>(mx), static_cast<float>(my));
-        } else if (!leftShiftDown && leftShiftWasDown_) {
+        } else if (!shiftHeld && leftShiftWasDown_) {
             if (radialWheelOpen_ && !radialToggleSticky_ && !radialUsedScroll_) {
                 int w = lastHoveredRadialWedge_;
                 if (w >= 0 && w < 5) {
@@ -1223,10 +1184,20 @@ void App::ProcessInteractiveInput(double dt, bool allowViewportControl) {
                 radialWheelOpen_ = false;
             }
         }
-    } else if (!radialToggleSticky_) {
-        radialWheelOpen_ = false;
+        if (shiftHeld && std::abs(pendingScroll_) > 1e-4) {
+            breath_.AdjustRadius(static_cast<float>(pendingScroll_) * 1.5f);
+            radialUsedScroll_ = true;
+            radialWheelOpen_ = false;
+            pendingScroll_ = 0.0;
+        }
+        leftShiftWasDown_ = shiftHeld;
+    } else {
+        if (primModalOpen || renderConfig_.inspectorOpen) {
+            radialWheelOpen_ = false;
+            radialToggleSticky_ = false;
+        }
+        leftShiftWasDown_ = shiftHeld;
     }
-    leftShiftWasDown_ = leftShiftDown;
 
     if (!renderConfig_.inspectorOpen && (radialWheelOpen_ || showQuickSettings_)) {
         wantInhale_ = false;
@@ -1234,6 +1205,41 @@ void App::ProcessInteractiveInput(double dt, bool allowViewportControl) {
         orbiting_ = false;
         return;
     }
+
+    if (!allowViewportControl && !orbiting_) {
+        pendingScroll_ = 0.0;
+        rmbWasDown_ = false;
+        rmbStartedEmpty_ = false;
+        wantInhale_ = false;
+        wantExhale_ = false;
+        return;
+    }
+
+    bool altHeld = (glfwGetKey(win, GLFW_KEY_LEFT_ALT) == GLFW_PRESS || glfwGetKey(win, GLFW_KEY_RIGHT_ALT) == GLFW_PRESS);
+
+    if (allowViewportControl && std::abs(pendingScroll_) > 1e-4) {
+        camera_.Zoom(static_cast<float>(pendingScroll_));
+        pendingScroll_ = 0.0;
+    }
+
+    if (allowKeyboardNav) {
+        // Standard PC God-Game Camera Rotate & Tilt:
+        //   Arrow keys always work; Q / E / R / F disabled while Inspector uses Q/E/R for ImGuizmo!
+        float yawKey = 0.0f, pitchKey = 0.0f;
+        const bool allowLetterOrbit = !renderConfig_.inspectorOpen;
+        if ((allowLetterOrbit && glfwGetKey(win, GLFW_KEY_Q) == GLFW_PRESS) || glfwGetKey(win, GLFW_KEY_LEFT) == GLFW_PRESS)  yawKey += 85.0f;
+        if ((allowLetterOrbit && glfwGetKey(win, GLFW_KEY_E) == GLFW_PRESS) || glfwGetKey(win, GLFW_KEY_RIGHT) == GLFW_PRESS) yawKey -= 85.0f;
+        if ((allowLetterOrbit && glfwGetKey(win, GLFW_KEY_R) == GLFW_PRESS) || glfwGetKey(win, GLFW_KEY_UP) == GLFW_PRESS)    pitchKey += 55.0f;
+        if ((allowLetterOrbit && glfwGetKey(win, GLFW_KEY_F) == GLFW_PRESS) || glfwGetKey(win, GLFW_KEY_DOWN) == GLFW_PRESS)  pitchKey -= 55.0f;
+        if (std::abs(yawKey) > 1e-3f || std::abs(pitchKey) > 1e-3f) {
+            camera_.Orbit(yawKey * static_cast<float>(dt), pitchKey * static_cast<float>(dt));
+            director_.Tutorial().movedCamera = true;
+        }
+    }
+
+    bool lmb = glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
+    bool rmb = glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
+    bool mmb = glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_MIDDLE) == GLFW_PRESS;
 
     if (suppressMouseUntilRelease_) {
         if (!lmb && !rmb) {
